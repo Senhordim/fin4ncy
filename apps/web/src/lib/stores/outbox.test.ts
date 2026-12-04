@@ -115,4 +115,154 @@ describe('OutboxStore (offline queue)', () => {
     expect(store.pendingCount).toBe(0);
     expect(await storage.getAll()).toHaveLength(0);
   });
+
+  it('tags entries with user_id and only drains entries matching the active user (Item 31)', async () => {
+    const storage = createMemoryOutboxStorage();
+    const store = new OutboxStore(storage);
+    await store.init();
+
+    store.setActiveUserId('user-a');
+    await store.enqueue(makePayload({ description: 'Conta A' }), 'ua-1');
+
+    store.setActiveUserId('user-b');
+    await store.enqueue(makePayload({ description: 'Conta B' }), 'ub-1');
+
+    const sent: string[] = [];
+    const res = await store.syncAll(async (entry) => {
+      sent.push(entry.idempotency_key);
+    });
+
+    expect(res).toEqual({ synced: 1, failed: 0 });
+    expect(sent).toEqual(['ub-1']);
+    expect(store.pending.map((e) => e.idempotency_key)).toEqual(['ua-1']);
+    expect(store.pending[0]?.user_id).toBe('user-a');
+  });
+
+  it('does not drain entries while paused (e.g. Demo mode) (Item 32)', async () => {
+    const storage = createMemoryOutboxStorage();
+    const store = new OutboxStore(storage);
+    await store.init();
+
+    store.setActiveUserId('user-real');
+    await store.enqueue(makePayload({ description: 'Real offline' }), 'real-1');
+
+    store.setPaused(true);
+    const sender = vi.fn(async () => {});
+    const res = await store.syncAll(sender);
+
+    expect(res).toEqual({ synced: 0, failed: 0 });
+    expect(sender).not.toHaveBeenCalled();
+    expect(store.pendingCount).toBe(1);
+    expect(await storage.getAll()).toHaveLength(1);
+  });
+
+  it('marks 4xx errors as failed and stops retrying them automatically (Item 33)', async () => {
+    const storage = createMemoryOutboxStorage();
+    const store = new OutboxStore(storage);
+    await store.init();
+
+    await store.enqueue(makePayload({ description: 'Inválido' }), 'bad-422');
+    await store.enqueue(makePayload({ description: 'Temporário' }), 'err-503');
+
+    const sender = vi.fn(async (entry) => {
+      if (entry.idempotency_key === 'bad-422') {
+        const err = new Error('Validation failed') as Error & { status?: number };
+        err.status = 422;
+        throw err;
+      }
+      const err = new Error('Service Unavailable') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    });
+
+    const first = await store.syncAll(sender);
+    expect(first).toEqual({ synced: 0, failed: 2 });
+
+    const badEntry = store.pending.find((e) => e.idempotency_key === 'bad-422');
+    const retryEntry = store.pending.find((e) => e.idempotency_key === 'err-503');
+    expect(badEntry?.status).toBe('failed');
+    expect(retryEntry?.status).toBe('pending');
+
+    // Second sync should NOT retry the 4xx failed entry
+    sender.mockClear();
+    await store.syncAll(sender);
+    expect(sender).toHaveBeenCalledTimes(1);
+    expect(sender.mock.calls[0]?.[0]?.idempotency_key).toBe('err-503');
+  });
+
+  it('retries automatically with exponential backoff and on visibilitychange (Item 33)', async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = createMemoryOutboxStorage();
+      const store = new OutboxStore(storage, { baseRetryDelayMs: 1000, maxRetryDelayMs: 10_000 });
+      let failCount = 0;
+      const sender = vi.fn(async () => {
+        if (failCount === 0) {
+          failCount += 1;
+          throw new Error('Temporary network glitch');
+        }
+      });
+
+      await store.init(sender);
+      await store.enqueue(makePayload({ description: 'Backoff item' }), 'bk-1');
+
+      const first = await store.syncAll();
+      expect(first).toEqual({ synced: 0, failed: 1 });
+      expect(store.pendingCount).toBe(1);
+
+      // Advance timer to trigger scheduled exponential backoff retry
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(store.pendingCount).toBe(0);
+      expect(sender).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects IndexedDB transactions when tx.onabort fires (Item 33)', async () => {
+    const fakeTx = {
+      error: new DOMException('Transaction aborted', 'AbortError'),
+      oncomplete: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      onabort: null as (() => void) | null,
+      objectStore: () => ({
+        put: () => {
+          queueMicrotask(() => fakeTx.onabort?.());
+        }
+      })
+    };
+    const fakeDb = {
+      objectStoreNames: { contains: () => true },
+      transaction: () => fakeTx
+    };
+    const fakeOpenReq = {
+      result: fakeDb,
+      error: null,
+      onupgradeneeded: null as (() => void) | null,
+      onsuccess: null as (() => void) | null,
+      onerror: null as (() => void) | null
+    };
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        queueMicrotask(() => fakeOpenReq.onsuccess?.());
+        return fakeOpenReq;
+      }
+    });
+
+    try {
+      const { createIndexedDbOutboxStorage } = await import('./outbox.svelte');
+      const idbStorage = createIndexedDbOutboxStorage();
+      await expect(
+        idbStorage.put({
+          id: 'abort-1',
+          idempotency_key: 'abort-1',
+          payload: makePayload(),
+          created_at: new Date().toISOString(),
+          attempts: 0
+        })
+      ).rejects.toThrow(/aborted/i);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

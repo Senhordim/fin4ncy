@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@fin4ncy/shared": "workspace:*",
+    "@tanstack/svelte-virtual": "^3.13.58",
     "clsx": "^2.1.1",
     "lucide-svelte": "^0.475.0",
     "tailwind-merge": "^3.0.2"
@@ -22,6 +23,7 @@
     "@sveltejs/kit": "^2.17.3",
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
     "@tailwindcss/vite": "^4.0.9",
+    "@vite-pwa/sveltekit": "^1.1.0",
     "svelte": "^5.20.5",
     "svelte-check": "^4.1.4",
     "tailwindcss": "^4.0.9",

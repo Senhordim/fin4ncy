@@ -1,13 +1,18 @@
 import { generateUuidV7 } from '@fin4ncy/shared';
 import type { CreateTransactionInput } from '$lib/api/types';
 
+export type OutboxEntryStatus = 'pending' | 'failed';
+
 export interface OutboxEntry {
   id: string;
   idempotency_key: string;
+  user_id?: string | null;
   payload: CreateTransactionInput;
   created_at: string;
   attempts: number;
+  status?: OutboxEntryStatus;
   last_error?: string;
+  next_retry_at?: string | null;
 }
 
 export interface OutboxStorage {
@@ -17,9 +22,22 @@ export interface OutboxStorage {
   clear(): Promise<void>;
 }
 
+export interface OutboxOptions {
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+}
+
 const DB_NAME = 'fin4ncy-outbox';
 const DB_VERSION = 1;
 const STORE_NAME = 'pending_transactions';
+const DEFAULT_BASE_RETRY_DELAY_MS = 2000;
+const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+
+function isClient4xxError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  return typeof status === 'number' && status >= 400 && status < 500;
+}
 
 export function createMemoryOutboxStorage(): OutboxStorage {
   const map = new Map<string, OutboxEntry>();
@@ -71,6 +89,8 @@ export function createIndexedDbOutboxStorage(): OutboxStorage {
           resolve(rows);
         };
         req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
+        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB read transaction failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read transaction aborted'));
       });
     },
     async put(entry) {
@@ -80,6 +100,7 @@ export function createIndexedDbOutboxStorage(): OutboxStorage {
         tx.objectStore(STORE_NAME).put(entry);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write transaction aborted'));
       });
     },
     async delete(id) {
@@ -89,6 +110,7 @@ export function createIndexedDbOutboxStorage(): OutboxStorage {
         tx.objectStore(STORE_NAME).delete(id);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete transaction aborted'));
       });
     },
     async clear() {
@@ -98,6 +120,7 @@ export function createIndexedDbOutboxStorage(): OutboxStorage {
         tx.objectStore(STORE_NAME).clear();
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB clear transaction aborted'));
       });
     }
   };
@@ -110,13 +133,48 @@ export class OutboxStore {
   pending = $state<OutboxEntry[]>([]);
   syncing = $state(false);
   pendingCount = $derived(this.pending.length);
+  failedCount = $derived(this.pending.filter((e) => e.status === 'failed').length);
 
   private storage: OutboxStorage;
   private initialized = false;
   private sender: OutboxSender | null = null;
+  private activeUserId: string | null = null;
+  private paused = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly baseRetryDelayMs: number;
+  private readonly maxRetryDelayMs: number;
 
-  constructor(storage?: OutboxStorage) {
+  constructor(storage?: OutboxStorage, options?: OutboxOptions) {
     this.storage = storage ?? createIndexedDbOutboxStorage();
+    this.baseRetryDelayMs = options?.baseRetryDelayMs ?? DEFAULT_BASE_RETRY_DELAY_MS;
+    this.maxRetryDelayMs = options?.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetry(delayMs: number): void {
+    this.clearRetryTimer();
+    if (this.paused || !this.isOnline || !this.sender) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.syncAll();
+    }, delayMs);
+  }
+
+  setActiveUserId(userId: string | null): void {
+    this.activeUserId = userId;
+  }
+
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.clearRetryTimer();
+    }
   }
 
   async init(sender?: OutboxSender): Promise<void> {
@@ -124,7 +182,7 @@ export class OutboxStore {
     if (this.initialized) return;
     this.initialized = true;
 
-    if (typeof navigator !== 'undefined') {
+    if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
       this.isOnline = navigator.onLine;
     }
 
@@ -141,10 +199,26 @@ export class OutboxStore {
       });
       window.addEventListener('offline', () => {
         this.isOnline = false;
+        this.clearRetryTimer();
       });
     }
 
-    if (this.isOnline && this.pending.length > 0 && this.sender) {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          const online =
+            typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+              ? navigator.onLine
+              : this.isOnline;
+          this.isOnline = online;
+          if (online) {
+            void this.syncAll();
+          }
+        }
+      });
+    }
+
+    if (this.isOnline && !this.paused && this.pending.length > 0 && this.sender) {
       void this.syncAll();
     }
   }
@@ -153,7 +227,11 @@ export class OutboxStore {
     this.sender = sender;
   }
 
-  async enqueue(payload: CreateTransactionInput, idempotencyKey?: string): Promise<OutboxEntry> {
+  async enqueue(
+    payload: CreateTransactionInput,
+    idempotencyKey?: string,
+    userId?: string | null
+  ): Promise<OutboxEntry> {
     const key = idempotencyKey ?? generateUuidV7();
     const existing = this.pending.find((e) => e.idempotency_key === key);
     if (existing) return existing;
@@ -161,9 +239,11 @@ export class OutboxStore {
     const entry: OutboxEntry = {
       id: key,
       idempotency_key: key,
+      user_id: userId !== undefined ? userId : this.activeUserId,
       payload,
       created_at: new Date().toISOString(),
-      attempts: 0
+      attempts: 0,
+      status: 'pending'
     };
     await this.storage.put(entry);
     this.pending = [...this.pending, entry];
@@ -176,23 +256,35 @@ export class OutboxStore {
   }
 
   async clear(): Promise<void> {
+    this.clearRetryTimer();
     await this.storage.clear();
     this.pending = [];
   }
 
   async syncAll(customSender?: OutboxSender): Promise<{ synced: number; failed: number }> {
     const fn = customSender ?? this.sender;
-    if (!fn || this.syncing || this.pending.length === 0) {
+    if (this.paused || !fn || this.syncing || this.pending.length === 0) {
       return { synced: 0, failed: 0 };
     }
 
+    const candidates = this.pending.filter((entry) => {
+      if (entry.status === 'failed') return false;
+      if (this.activeUserId !== null && entry.user_id !== this.activeUserId) return false;
+      return true;
+    });
+
+    if (candidates.length === 0) {
+      return { synced: 0, failed: 0 };
+    }
+
+    this.clearRetryTimer();
     this.syncing = true;
     let synced = 0;
     let failed = 0;
+    let minBackoffMs: number | null = null;
 
     try {
-      const snapshot = [...this.pending];
-      for (const entry of snapshot) {
+      for (const entry of candidates) {
         try {
           await fn(entry);
           await this.storage.delete(entry.id);
@@ -200,10 +292,25 @@ export class OutboxStore {
           synced += 1;
         } catch (err) {
           failed += 1;
+          const nextAttempts = entry.attempts + 1;
+          const clientError = isClient4xxError(err);
+          const backoffMs = clientError
+            ? null
+            : Math.min(
+                this.baseRetryDelayMs * Math.pow(2, Math.max(0, nextAttempts - 1)),
+                this.maxRetryDelayMs
+              );
+
+          if (backoffMs !== null) {
+            minBackoffMs = minBackoffMs === null ? backoffMs : Math.min(minBackoffMs, backoffMs);
+          }
+
           const updated: OutboxEntry = {
             ...entry,
-            attempts: entry.attempts + 1,
-            last_error: err instanceof Error ? err.message : 'Falha na sincronização'
+            attempts: nextAttempts,
+            status: clientError ? 'failed' : 'pending',
+            last_error: err instanceof Error ? err.message : 'Falha na sincronização',
+            next_retry_at: backoffMs !== null ? new Date(Date.now() + backoffMs).toISOString() : null
           };
           await this.storage.put(updated);
           this.pending = this.pending.map((e) => (e.id === entry.id ? updated : e));
@@ -211,6 +318,10 @@ export class OutboxStore {
       }
     } finally {
       this.syncing = false;
+    }
+
+    if (minBackoffMs !== null && this.isOnline && !this.paused && this.sender) {
+      this.scheduleRetry(minBackoffMs);
     }
 
     return { synced, failed };

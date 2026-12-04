@@ -26,7 +26,7 @@
   import { app } from '$lib/stores/app.svelte';
   import { outbox } from '$lib/stores/outbox.svelte';
   import { toast } from '$lib/stores/toast.svelte';
-  import { cn, parseDigitsToCents } from '$lib/utils';
+  import { cn, formatLocalDate, parseDigitsToCents, toDateKey } from '$lib/utils';
   import { compressImageToWebp, type CompressedReceiptResult } from '$lib/utils/image';
   import DrawerModal from './ui/DrawerModal.svelte';
   import Button from './ui/Button.svelte';
@@ -45,7 +45,7 @@
   let accountId = $state('');
   let destinationAccountId = $state('');
   let selectedCategoryId = $state<string>('');
-  let dateValue = $state(new Date().toISOString().slice(0, 10));
+  let dateValue = $state(formatLocalDate());
   let submitting = $state(false);
 
   // IA Texto state
@@ -67,6 +67,7 @@
   let mediaStream: MediaStream | null = null;
   let audioChunks: Blob[] = [];
   let recordTimer: ReturnType<typeof setInterval> | null = null;
+  let recordingCancelled = false;
 
   // Recibo (OCR) state
   let receiptPreviewUrl = $state<string | null>(null);
@@ -149,7 +150,7 @@
     rawDigits = '';
     description = '';
     selectedCategoryId = '';
-    dateValue = new Date().toISOString().slice(0, 10);
+    dateValue = formatLocalDate();
     type = 'expense';
 
     nlText = '';
@@ -177,7 +178,7 @@
     description = draft.description;
     accountId = draft.account_id ?? accountId ?? app.accounts[0]?.id ?? '';
     selectedCategoryId = draft.category_id ?? '';
-    dateValue = draft.occurred_at ? draft.occurred_at.slice(0, 10) : new Date().toISOString().slice(0, 10);
+    dateValue = draft.occurred_at ? toDateKey(draft.occurred_at) : formatLocalDate();
     activeTab = 'manual';
   }
 
@@ -237,6 +238,7 @@
 
   // ---- Voz (MediaRecorder) ----
   function stopMediaTracks() {
+    recordingCancelled = true;
     if (recordTimer) {
       clearInterval(recordTimer);
       recordTimer = null;
@@ -249,6 +251,7 @@
       }
     }
     mediaRecorder = null;
+    audioChunks = [];
     if (mediaStream) {
       for (const track of mediaStream.getTracks()) {
         track.stop();
@@ -261,6 +264,7 @@
   async function startVoiceRecording() {
     voiceError = '';
     voiceDraft = null;
+    recordingCancelled = false;
 
     if (
       typeof navigator === 'undefined' ||
@@ -290,6 +294,14 @@
       };
 
       mediaRecorder.onstop = async () => {
+        if (recordingCancelled) {
+          audioChunks = [];
+          if (mediaStream) {
+            for (const track of mediaStream.getTracks()) track.stop();
+            mediaStream = null;
+          }
+          return;
+        }
         const blob = new Blob(audioChunks, {
           type: mediaRecorder?.mimeType || 'audio/webm'
         });

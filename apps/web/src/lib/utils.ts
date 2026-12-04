@@ -83,6 +83,34 @@ export function currentMonthKey(now: Date = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }
 
+export function formatLocalDate(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function getMonthDateRange(monthKey: string): { dateFrom: string; dateTo: string } {
+  const [y, m] = monthKey.split('-').map((n) => Number.parseInt(n, 10));
+  if (!y || !m) {
+    const fallback = currentMonthKey();
+    return getMonthDateRange(fallback);
+  }
+  const lastDay = new Date(y, m, 0).getDate();
+  const mm = String(m).padStart(2, '0');
+  return {
+    dateFrom: `${y}-${mm}-01`,
+    dateTo: `${y}-${mm}-${String(lastDay).padStart(2, '0')}`
+  };
+}
+
+export function isDemoModeEnabled(options: {
+  publicEnableDemo?: string;
+  isDev?: boolean;
+}): boolean {
+  return options.publicEnableDemo === 'true' || Boolean(options.isDev);
+}
+
 export function formatMonthLabel(monthKey: string): string {
   const [y, m] = monthKey.split('-').map((n) => Number.parseInt(n, 10));
   if (!y || !m) return monthKey;

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { Search, Sparkles, Trash2, X } from 'lucide-svelte';
+  import { createVirtualizer } from '@tanstack/svelte-virtual';
+  import { Loader2, Search, Sparkles, Trash2, X } from 'lucide-svelte';
+  import type { Transaction } from '$lib/api/types';
   import { app } from '$lib/stores/app.svelte';
   import { cn, groupTransactionsByDay } from '$lib/utils';
   import Card from '$lib/components/ui/Card.svelte';
@@ -37,6 +39,47 @@
   });
 
   const grouped = $derived(groupTransactionsByDay(filteredTransactions));
+
+  type VirtualRow =
+    | { kind: 'header'; key: string; label: string }
+    | { kind: 'tx'; key: string; tx: Transaction; isFirst: boolean; isLast: boolean };
+
+  const virtualRows = $derived.by<VirtualRow[]>(() => {
+    const rows: VirtualRow[] = [];
+    for (const group of grouped) {
+      rows.push({ kind: 'header', key: `h-${group.dateKey}`, label: group.label });
+      group.items.forEach((tx, idx) => {
+        rows.push({
+          kind: 'tx',
+          key: tx.id,
+          tx,
+          isFirst: idx === 0,
+          isLast: idx === group.items.length - 1
+        });
+      });
+    }
+    return rows;
+  });
+
+  let scrollContainerEl = $state<HTMLDivElement | null>(null);
+
+  const virtualizer = createVirtualizer<HTMLDivElement, HTMLDivElement>({
+    count: 0,
+    getScrollElement: () => scrollContainerEl,
+    estimateSize: () => 84,
+    overscan: 8
+  });
+
+  $effect(() => {
+    const rows = virtualRows;
+    $virtualizer.setOptions({
+      count: rows.length,
+      getScrollElement: () => scrollContainerEl,
+      estimateSize: (index) => (rows[index]?.kind === 'header' ? 36 : 84),
+      getItemKey: (index) => rows[index]?.key ?? index,
+      overscan: 8
+    });
+  });
 
   const tabs: Array<{ id: FilterTab; label: string }> = [
     { id: 'all', label: 'Todos' },
@@ -135,8 +178,8 @@
     </div>
   </div>
 
-  <!-- Lista Agrupada por Dia -->
-  {#if grouped.length === 0}
+  <!-- Lista Virtualizada Agrupada por Dia -->
+  {#if virtualRows.length === 0}
     <Card class="p-8 text-center space-y-2">
       <p class="text-sm font-medium">Nenhuma transação encontrada</p>
       <p class="text-xs text-muted-foreground">
@@ -144,80 +187,117 @@
       </p>
     </Card>
   {:else}
-    <div class="space-y-4">
-      {#each grouped as group (group.dateKey)}
-        <section class="space-y-2">
-          <h2 class="px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {group.label}
-          </h2>
-
-          <Card class="divide-y divide-border/60 overflow-hidden">
-            {#each group.items as tx (tx.id)}
-              {@const visual = app.getCategoryVisual(tx.category_id)}
-              {@const account = app.accountMap.get(tx.account_id)}
-              <div class="flex items-center gap-3 p-3.5 transition-colors hover:bg-accent/40">
-                <button
-                  type="button"
-                  onclick={() => (app.recategorizeTxId = tx.id)}
-                  aria-label={`Recategorizar ${tx.description}`}
-                  class="shrink-0 cursor-pointer transition-transform active:scale-95"
+    <div
+      bind:this={scrollContainerEl}
+      class="max-h-[70vh] overflow-y-auto pr-1"
+      aria-label="Lista de transações"
+    >
+      <div
+        class="relative w-full"
+        style="height: {$virtualizer.getTotalSize()}px;"
+      >
+        {#each $virtualizer.getVirtualItems() as vItem (vItem.key)}
+          {@const row = virtualRows[vItem.index]}
+          {#if row}
+            <div
+              class="absolute top-0 left-0 w-full"
+              style="transform: translateY({vItem.start}px);"
+            >
+              {#if row.kind === 'header'}
+                <h2 class="px-1 pt-2 pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {row.label}
+                </h2>
+              {:else}
+                {@const tx = row.tx}
+                {@const visual = app.getCategoryVisual(tx.category_id)}
+                {@const account = app.accountMap.get(tx.account_id)}
+                <div
+                  class={cn(
+                    'flex items-center gap-3 border-x border-border bg-card p-3.5 transition-colors hover:bg-accent/40',
+                    row.isFirst && 'rounded-t-2xl border-t',
+                    row.isLast ? 'rounded-b-2xl border-b mb-2' : 'border-b border-border/60'
+                  )}
                 >
-                  <CategoryIcon icon={visual.icon} color={visual.color} />
-                </button>
-
-                <div class="min-w-0 flex-1">
-                  <div class="flex items-center gap-2">
-                    <p class="truncate text-sm font-semibold">{tx.description}</p>
-                  </div>
-
-                  <div class="mt-1 flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onclick={() => (app.recategorizeTxId = tx.id)}
-                      class="inline-flex min-h-7 items-center rounded-lg bg-secondary/80 px-2 py-0.5 text-xs font-medium text-foreground hover:bg-primary/15 hover:text-primary cursor-pointer"
-                    >
-                      {app.getCategoryLabel(tx.category_id)}
-                    </button>
-
-                    <button
-                      type="button"
-                      onclick={() => (app.recategorizeTxId = tx.id)}
-                      class="cursor-pointer"
-                    >
-                      <AiSourceBadge
-                        source={tx.categorization_source}
-                        confidence={tx.confidence_score}
-                        needsReview={tx.needs_review}
-                      />
-                    </button>
-
-                    {#if account}
-                      <span class="text-[11px] text-muted-foreground">• {account.name}</span>
-                    {/if}
-                  </div>
-                </div>
-
-                <div class="flex shrink-0 flex-col items-end gap-1">
-                  <MoneyDisplay
-                    cents={tx.amount_cents}
-                    currency={tx.currency}
-                    kind={tx.type}
-                    class="text-sm"
-                  />
                   <button
                     type="button"
-                    onclick={() => void app.deleteTransaction(tx.id)}
-                    aria-label={`Excluir ${tx.description}`}
-                    class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/15 hover:text-destructive cursor-pointer"
+                    onclick={() => (app.recategorizeTxId = tx.id)}
+                    aria-label={`Recategorizar ${tx.description}`}
+                    class="shrink-0 cursor-pointer transition-transform active:scale-95"
                   >
-                    <Trash2 class="h-3.5 w-3.5" />
+                    <CategoryIcon icon={visual.icon} color={visual.color} />
                   </button>
+
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-2">
+                      <p class="truncate text-sm font-semibold">{tx.description}</p>
+                    </div>
+
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onclick={() => (app.recategorizeTxId = tx.id)}
+                        class="inline-flex min-h-7 items-center rounded-lg bg-secondary/80 px-2 py-0.5 text-xs font-medium text-foreground hover:bg-primary/15 hover:text-primary cursor-pointer"
+                      >
+                        {app.getCategoryLabel(tx.category_id)}
+                      </button>
+
+                      <button
+                        type="button"
+                        onclick={() => (app.recategorizeTxId = tx.id)}
+                        class="cursor-pointer"
+                      >
+                        <AiSourceBadge
+                          source={tx.categorization_source}
+                          confidence={tx.confidence_score}
+                          needsReview={tx.needs_review}
+                        />
+                      </button>
+
+                      {#if account}
+                        <span class="text-[11px] text-muted-foreground">• {account.name}</span>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 flex-col items-end gap-1">
+                    <MoneyDisplay
+                      cents={tx.amount_cents}
+                      currency={tx.currency}
+                      kind={tx.type}
+                      class="text-sm"
+                    />
+                    <button
+                      type="button"
+                      onclick={() => void app.deleteTransaction(tx.id)}
+                      aria-label={`Excluir ${tx.description}`}
+                      class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/15 hover:text-destructive cursor-pointer"
+                    >
+                      <Trash2 class="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            {/each}
-          </Card>
-        </section>
-      {/each}
+              {/if}
+            </div>
+          {/if}
+        {/each}
+      </div>
     </div>
+
+    {#if app.transactionsNextCursor}
+      <div class="flex justify-center pt-2">
+        <Button
+          variant="outline"
+          disabled={app.loadingMoreTransactions}
+          onclick={() => void app.loadMoreTransactions()}
+        >
+          {#if app.loadingMoreTransactions}
+            <Loader2 class="h-4 w-4 animate-spin" />
+            Carregando...
+          {:else}
+            Carregar mais
+          {/if}
+        </Button>
+      </div>
+    {/if}
   {/if}
 </div>
