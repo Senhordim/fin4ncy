@@ -248,6 +248,7 @@ async function parseTextWithLlm(
       body: JSON.stringify({
         model: config.model,
         temperature: 0.1,
+        max_tokens: 512,
         messages: [
           {
             role: 'system',
@@ -463,12 +464,9 @@ export async function parseTransactionText(
 export async function transcribeAudio(
   input: TranscribeAudioInput,
 ): Promise<TranscribeAudioResult> {
-  const mockMode =
-    process.env.AI_MOCK_MODE === 'true' ||
-    !process.env.OPENAI_API_KEY?.trim() ||
-    process.env.NODE_ENV === 'test';
+  const isExplicitMock = process.env.AI_MOCK_MODE === 'true';
 
-  if (mockMode) {
+  if (isExplicitMock) {
     // Allow tests to pass UTF-8 bytes prefixed with "mock:" for deterministic assertions
     const preview = Buffer.from(input.bytes.slice(0, 256)).toString('utf8');
     if (preview.startsWith('mock:')) {
@@ -483,9 +481,18 @@ export async function transcribeAudio(
     };
   }
 
-  const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const apiKey = process.env.OPENAI_API_KEY!.trim();
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Audio transcription provider not configured (OPENAI_API_KEY missing).');
+  }
 
+  if (!aiCircuitBreaker.canExecute('fast')) {
+    throw new Error('Audio transcription circuit breaker is open.');
+  }
+
+  const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
+
+  let response: Response;
   try {
     const form = new FormData();
     const blob = new Blob([Buffer.from(input.bytes)], {
@@ -495,7 +502,7 @@ export async function transcribeAudio(
     form.append('model', process.env.OPENAI_STT_MODEL ?? 'whisper-1');
     form.append('language', 'pt');
 
-    const response = await fetch(`${baseUrl}/audio/transcriptions`, {
+    response = await fetch(`${baseUrl}/audio/transcriptions`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -503,23 +510,26 @@ export async function transcribeAudio(
       body: form,
       signal: AbortSignal.timeout(10_000),
     });
-
-    if (!response.ok) {
-      return {
-        text: 'Paguei 45,90 no iFood hoje',
-        provider: 'mock',
-      };
-    }
-
-    const payload = (await response.json()) as { text?: string };
-    return {
-      text: payload.text?.trim() || 'Paguei 45,90 no iFood hoje',
-      provider: 'openai',
-    };
-  } catch {
-    return {
-      text: 'Paguei 45,90 no iFood hoje',
-      provider: 'mock',
-    };
+  } catch (err) {
+    aiCircuitBreaker.recordFailure('fast');
+    throw err instanceof Error ? err : new Error('Audio transcription request failed.');
   }
+
+  if (!response.ok) {
+    aiCircuitBreaker.recordFailure('fast');
+    throw new Error(`Audio transcription provider failed with HTTP ${response.status}.`);
+  }
+
+  const payload = (await response.json()) as { text?: string };
+  const text = payload.text?.trim();
+  if (!text) {
+    aiCircuitBreaker.recordFailure('fast');
+    throw new Error('Audio transcription provider returned an empty transcription.');
+  }
+
+  aiCircuitBreaker.recordSuccess('fast');
+  return {
+    text,
+    provider: 'openai',
+  };
 }

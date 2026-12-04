@@ -1,5 +1,6 @@
 import { normalizeDescription, type CategoryKind } from '@fin4ncy/shared';
 import { z } from 'zod';
+import { aiCircuitBreaker } from './circuit-breaker.js';
 import { redactPii } from './pii.js';
 import type { SemanticNeighbor } from './semantic-memory.js';
 
@@ -286,7 +287,7 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
   }
 
   const config = resolveLlmConfig();
-  if (config.isMock || !config.apiKey) {
+  if (config.isMock || !config.apiKey || !aiCircuitBreaker.canExecute('fast')) {
     return categorizeWithHeuristic(input);
   }
 
@@ -330,6 +331,7 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
       body: JSON.stringify({
         model: config.model,
         temperature: 0.1,
+        max_tokens: 256,
         messages: [
           {
             role: 'system',
@@ -373,6 +375,7 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
     });
 
     if (!response.ok) {
+      aiCircuitBreaker.recordFailure('fast');
       return categorizeWithHeuristic(input);
     }
 
@@ -381,13 +384,17 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
     };
     const rawContent = payload.choices?.[0]?.message?.content;
     if (!rawContent) {
+      aiCircuitBreaker.recordFailure('fast');
       return categorizeWithHeuristic(input);
     }
 
     const parsed = llmResponseSchema.safeParse(JSON.parse(rawContent));
     if (!parsed.success) {
+      aiCircuitBreaker.recordFailure('fast');
       return categorizeWithHeuristic(input);
     }
+
+    aiCircuitBreaker.recordSuccess('fast');
 
     const chosenId =
       parsed.data.category_id && validIds.has(parsed.data.category_id)
@@ -400,6 +407,7 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
       rationale: parsed.data.rationale,
     };
   } catch {
+    aiCircuitBreaker.recordFailure('fast');
     return categorizeWithHeuristic(input);
   }
 }

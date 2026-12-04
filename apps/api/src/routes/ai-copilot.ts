@@ -245,7 +245,7 @@ aiCopilotRoutes.openapi(sendMessageRoute, async (c) => {
   const { content } = c.req.valid('json');
   const userContent = content.trim();
 
-  // Verify conversation ownership, persist user message, and load recent history
+  // Verify conversation ownership, persist user message, and load the 20 MOST RECENT messages
   const history = await withUserContext(db, userId, async (tx) => {
     const [conv] = await tx
       .select()
@@ -261,11 +261,11 @@ aiCopilotRoutes.openapi(sendMessageRoute, async (c) => {
 
     if (!conv) return null;
 
-    const prior = await tx
+    const priorDesc = await tx
       .select({ role: aiMessages.role, content: aiMessages.content })
       .from(aiMessages)
       .where(and(eq(aiMessages.conversationId, conversationId), eq(aiMessages.userId, userId)))
-      .orderBy(asc(aiMessages.createdAt))
+      .orderBy(desc(aiMessages.createdAt))
       .limit(20);
 
     await tx.insert(aiMessages).values({
@@ -282,13 +282,17 @@ aiCopilotRoutes.openapi(sendMessageRoute, async (c) => {
       .set({ updatedAt: new Date() })
       .where(eq(aiConversations.id, conversationId));
 
-    return prior
+    return priorDesc
+      .reverse()
       .filter((m): m is { role: 'user' | 'assistant'; content: string } =>
         m.role === 'user' || m.role === 'assistant',
       );
   });
 
   if (!history) throw notFound('Conversation not found.');
+
+  const assistantMessageId = generateUuidV7();
+  const requestSignal = c.req.raw.signal;
 
   const sseResponse = streamSSE(c, async (stream) => {
     let closed = false;
@@ -303,10 +307,8 @@ aiCopilotRoutes.openapi(sendMessageRoute, async (c) => {
       }
     }, 10_000);
 
-    let doneEmitted = false;
     const emit = async (event: CopilotSseEvent) => {
       if (closed) return;
-      if (event.event === 'done') doneEmitted = true;
       await stream.writeSSE({
         event: event.event,
         data: JSON.stringify(event.data),
@@ -314,43 +316,48 @@ aiCopilotRoutes.openapi(sendMessageRoute, async (c) => {
     };
 
     try {
-      const reply = await withUserContext(db, userId, async (tx) => {
-        const result = await streamCopilotReply(
-          tx,
-          {
-            userId,
-            conversationId,
-            message: userContent,
-            history,
-          },
-          emit,
-        );
-
-        const assistantMsgId = generateUuidV7();
-        await tx.insert(aiMessages).values({
-          id: assistantMsgId,
-          conversationId,
+      // Item 22: Run LLM stream OUTSIDE db.transaction; tools use short transactions via runDb
+      const reply = await streamCopilotReply(
+        db,
+        {
           userId,
-          role: 'assistant',
-          content: result.content,
-          citations: result.citations,
-          toolCalls: (result.toolCalls as Record<string, unknown>[]) ?? null,
-          model: result.model,
+          conversationId,
+          message: userContent,
+          history,
+          signal: requestSignal,
+          assistantMessageId,
+          emitDone: false,
+          runDb: (fn) => withUserContext(db, userId, fn),
+        },
+        emit,
+      );
+
+      // Item 25: Do NOT persist rate-limited/provider-error responses as assistant history
+      if (!reply.rateLimited) {
+        await withUserContext(db, userId, async (tx) => {
+          await tx.insert(aiMessages).values({
+            id: assistantMessageId,
+            conversationId,
+            userId,
+            role: 'assistant',
+            content: reply.content,
+            citations: reply.citations,
+            toolCalls: (reply.toolCalls as Record<string, unknown>[]) ?? null,
+            model: reply.model,
+          });
+
+          await tx
+            .update(aiConversations)
+            .set({ updatedAt: new Date() })
+            .where(eq(aiConversations.id, conversationId));
         });
+      }
 
-        await tx
-          .update(aiConversations)
-          .set({ updatedAt: new Date() })
-          .where(eq(aiConversations.id, conversationId));
-
-        return { ...result, assistantMsgId };
-      });
-
-      if (!doneEmitted && !closed) {
+      if (!closed) {
         await stream.writeSSE({
           event: 'done',
           data: JSON.stringify({
-            message_id: reply.assistantMsgId,
+            message_id: assistantMessageId,
             conversation_id: conversationId,
             model: reply.model,
           }),

@@ -178,7 +178,7 @@ export const COPILOT_TOOL_DEFINITIONS: readonly OpenAiToolDefinition[] = [
 const spendingArgsSchema = z.object({
   start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  account_ids: z.array(z.string()).optional(),
+  account_ids: z.array(z.string().uuid()).optional(),
   type: z.enum(['expense', 'income']).default('expense'),
 });
 
@@ -190,7 +190,7 @@ const compareMonthsArgsSchema = z.object({
 
 const searchTxArgsSchema = z.object({
   query: z.string().max(120).optional(),
-  category_id: z.string().optional(),
+  category_id: z.string().uuid().optional(),
   min_amount_cents: z.number().int().min(0).optional(),
   max_amount_cents: z.number().int().min(0).optional(),
   start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
@@ -199,7 +199,7 @@ const searchTxArgsSchema = z.object({
 });
 
 const budgetArgsSchema = z.object({
-  month: z.string().regex(/^\d{4}-\d{2}$/),
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
 });
 
 const balancesArgsSchema = z.object({
@@ -487,20 +487,30 @@ export async function toolGetBudgetStatus(
   const bounds = monthBounds(args.month);
   const catNames = await loadCategoryNameMap(db, userId);
 
-  const [userBudgets, monthExpenses] = await Promise.all([
+  const [rawUserBudgets, rawMonthExpenses] = await Promise.all([
     db
       .select({
         id: budgets.id,
         categoryId: budgets.categoryId,
+        periodType: budgets.periodType,
+        periodStart: budgets.periodStart,
         limitCents: budgets.limitCents,
         alertThresholdPct: budgets.alertThresholdPct,
       })
       .from(budgets)
-      .where(and(eq(budgets.userId, userId), isNull(budgets.deletedAt))),
+      .where(
+        and(
+          eq(budgets.userId, userId),
+          isNull(budgets.deletedAt),
+          gte(budgets.periodStart, bounds.start),
+          lte(budgets.periodStart, bounds.end),
+        ),
+      ),
     db
       .select({
         categoryId: transactions.categoryId,
         amountCents: transactions.amountCents,
+        occurredOn: transactions.occurredOn,
       })
       .from(transactions)
       .where(
@@ -513,6 +523,16 @@ export async function toolGetBudgetStatus(
         ),
       ),
   ]);
+
+  const userBudgets = rawUserBudgets.filter((b) => {
+    if (!b.periodStart) return true;
+    return b.periodStart >= bounds.start && b.periodStart <= bounds.end;
+  });
+
+  const monthExpenses = rawMonthExpenses.filter((tx) => {
+    if (!tx.occurredOn) return true;
+    return tx.occurredOn >= bounds.start && tx.occurredOn <= bounds.end;
+  });
 
   const spentByCategory = new Map<string, number>();
   let totalSpentCents = 0;

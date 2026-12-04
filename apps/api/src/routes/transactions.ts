@@ -1,4 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
+import { bodyLimit } from 'hono/body-limit';
 import {
   accounts,
   and,
@@ -18,6 +19,7 @@ import {
   withUserContext,
 } from '@fin4ncy/db';
 import {
+  createProblemDetails,
   DEFAULT_AI_CONFIDENCE_THRESHOLD,
   DEFAULT_TIMEZONE,
   formatDateInTimezone,
@@ -25,7 +27,7 @@ import {
   normalizeDescription,
 } from '@fin4ncy/shared';
 import { decodeTransactionCursor, encodeTransactionCursor } from '../lib/cursor.js';
-import { notFound, unprocessable } from '../lib/errors.js';
+import { ApiError, notFound, unprocessable } from '../lib/errors.js';
 import {
   assertOwnedAccount,
   assertOwnedCategory,
@@ -34,7 +36,9 @@ import {
 import { buildTransferPair, getSignedDelta } from '../lib/transfers.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireIdempotencyMiddleware } from '../middleware/idempotency.js';
+import { rateLimit } from '../middleware/rate-limit.js';
 import {
+  buildEmbeddingText,
   categorizeTransaction,
   parseTransactionText,
   recordCategorizationFeedback,
@@ -512,6 +516,35 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
   return c.json({ data: serializeTransaction(created) }, 201);
 });
 
+const MAX_AUDIO_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/x-m4a',
+]);
+
+const aiEndpointRateLimit = rateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'ai' });
+const parseBodyLimit = bodyLimit({
+  maxSize: 11 * 1024 * 1024, // 10 MB audio + multipart overhead
+  onError: (c) =>
+    c.json(
+      createProblemDetails({
+        type: 'https://api.fin4ncy.app/errors/audio-too-large',
+        title: 'Payload Too Large',
+        status: 413,
+        detail: 'Audio upload exceeds the maximum allowed size of 10 MB.',
+        instance: c.req.path,
+        code: 'AUDIO_TOO_LARGE',
+        trace_id: c.get('traceId'),
+      }),
+      413,
+      { 'Content-Type': 'application/problem+json' },
+    ),
+});
+
 // POST /transactions/parse (natural language text or audio -> TransactionDraft)
 const parseTransactionRoute = createRoute({
   method: 'post',
@@ -519,32 +552,21 @@ const parseTransactionRoute = createRoute({
   tags: ['Transactions', 'AI'],
   summary: 'Parse natural language text or audio into a structured TransactionDraft',
   security: [{ bearerAuth: [] }],
-  request: {
-    body: {
-      required: true,
-      content: {
-        'application/json': {
-          schema: z.object({
-            text: z.string().min(1).max(500),
-            account_id: UuidSchema.optional(),
-          }),
-        },
-        'multipart/form-data': {
-          schema: z.object({
-            audio: z.any().optional(),
-            text: z.string().optional(),
-            account_id: UuidSchema.optional(),
-          }),
-        },
-      },
-    },
-  },
+  middleware: [aiEndpointRateLimit, parseBodyLimit] as const,
   responses: {
     200: {
       description: 'Parsed transaction draft',
       content: {
         'application/json': {
           schema: z.object({ data: TransactionDraftSchema }),
+        },
+      },
+    },
+    413: {
+      description: 'Audio file too large',
+      content: {
+        'application/problem+json': {
+          schema: ErrorResponses[422].content['application/problem+json'].schema,
         },
       },
     },
@@ -578,15 +600,34 @@ transactionRoutes.openapi(parseTransactionRoute, async (c) => {
 
     if (audioField && typeof audioField !== 'string' && 'arrayBuffer' in audioField) {
       const file = audioField as File;
+      const normalizedMime = (file.type || '').trim().toLowerCase().split(';')[0]?.trim() ?? '';
+      if (!ALLOWED_AUDIO_MIME_TYPES.has(normalizedMime)) {
+        throw unprocessable(
+          `Unsupported audio MIME type "${normalizedMime || 'unknown'}".`,
+          [{ field: 'audio', message: 'Supported types: webm, ogg, mp4, mpeg, wav, x-m4a' }],
+          'INVALID_AUDIO_TYPE',
+        );
+      }
+
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (bytes.byteLength === 0) {
         throw unprocessable('Audio file cannot be empty.', [
           { field: 'audio', message: 'Audio file is empty' },
         ]);
       }
+      if (bytes.byteLength > MAX_AUDIO_SIZE_BYTES) {
+        throw new ApiError({
+          status: 413,
+          code: 'AUDIO_TOO_LARGE',
+          title: 'Payload Too Large',
+          detail: 'Audio upload exceeds the maximum allowed size of 10 MB.',
+        });
+      }
+
+      // Item 22: External STT call runs OUTSIDE db.transaction
       const transcription = await transcribeAudio({
         bytes,
-        mimeType: file.type || 'audio/webm',
+        mimeType: normalizedMime,
         filename: file.name,
       });
       text = transcription.text;
@@ -615,12 +656,11 @@ transactionRoutes.openapi(parseTransactionRoute, async (c) => {
     accountId = parsed.data.account_id ?? null;
   }
 
-  const draft = await withUserContext(db, userId, async (tx) => {
-    return parseTransactionText(tx, {
-      userId,
-      text,
-      defaultAccountId: accountId,
-    });
+  // Item 22: External LLM parse runs OUTSIDE db.transaction
+  const draft = await parseTransactionText(db, {
+    userId,
+    text,
+    defaultAccountId: accountId,
   });
 
   return c.json({ data: draft }, 200);
@@ -633,7 +673,7 @@ const quickTransactionRoute = createRoute({
   tags: ['Transactions', 'AI'],
   summary: 'Quick-add transaction from natural language text (creates if confident, otherwise returns draft)',
   security: [{ bearerAuth: [] }],
-  middleware: [requireIdempotencyMiddleware] as const,
+  middleware: [aiEndpointRateLimit, requireIdempotencyMiddleware] as const,
   request: {
     body: {
       required: true,
@@ -679,88 +719,101 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
   const userId = c.get('userId');
   const db = c.get('db');
   const body = c.req.valid('json');
+  const quickIdempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
-  const outcome = await withUserContext(db, userId, async (tx) => {
-    const [userRow] = await tx
-      .select({
-        aiConfidenceThreshold: users.aiConfidenceThreshold,
-        timezone: users.timezone,
-      })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-
-    const threshold = userRow?.aiConfidenceThreshold
-      ? Number(userRow.aiConfidenceThreshold)
-      : DEFAULT_AI_CONFIDENCE_THRESHOLD;
-    const userTimezone = userRow?.timezone || DEFAULT_TIMEZONE;
-
-    let resolvedAccountId: string | null = body.account_id ?? null;
-    if (resolvedAccountId) {
-      const [acc] = await tx
-        .select({ id: accounts.id })
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.id, resolvedAccountId),
-            eq(accounts.userId, userId),
-            isNull(accounts.deletedAt),
-          ),
-        )
+  // Short transaction 1: read user preferences & resolve default account
+  const { threshold, userTimezone, resolvedAccountId } = await withUserContext(
+    db,
+    userId,
+    async (tx) => {
+      const [userRow] = await tx
+        .select({
+          aiConfidenceThreshold: users.aiConfidenceThreshold,
+          timezone: users.timezone,
+        })
+        .from(users)
+        .where(eq(users.id, userId))
         .limit(1);
-      if (!acc) {
-        throw unprocessable('Account not found.', [
-          { field: 'account_id', message: 'Account does not exist' },
-        ]);
+
+      const userThreshold = userRow?.aiConfidenceThreshold
+        ? Number(userRow.aiConfidenceThreshold)
+        : DEFAULT_AI_CONFIDENCE_THRESHOLD;
+      const tz = userRow?.timezone || DEFAULT_TIMEZONE;
+
+      let accId: string | null = body.account_id ?? null;
+      if (accId) {
+        const acc = await assertOwnedAccount(tx, userId, accId);
+        if (acc.isArchived) {
+          throw unprocessable(
+            'Cannot create transactions in an archived account.',
+            [{ field: 'account_id', message: 'Account is archived' }],
+            'ACCOUNT_ARCHIVED',
+          );
+        }
+      } else {
+        const [firstAcc] = await tx
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(
+            and(
+              eq(accounts.userId, userId),
+              eq(accounts.isArchived, false),
+              isNull(accounts.deletedAt),
+            ),
+          )
+          .limit(1);
+        accId = firstAcc?.id ?? null;
       }
-    } else {
-      const [firstAcc] = await tx
-        .select({ id: accounts.id })
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.userId, userId),
-            eq(accounts.isArchived, false),
-            isNull(accounts.deletedAt),
-          ),
-        )
-        .limit(1);
-      resolvedAccountId = firstAcc?.id ?? null;
-    }
 
-    const draft = await parseTransactionText(tx, {
-      userId,
-      text: body.text.trim(),
-      defaultAccountId: resolvedAccountId,
-    });
+      return { threshold: userThreshold, userTimezone: tz, resolvedAccountId: accId };
+    },
+  );
 
-    const targetAccountId = draft.account_id ?? resolvedAccountId;
+  // Item 22: Run external LLM parse OUTSIDE db.transaction
+  const draft = await parseTransactionText(db, {
+    userId,
+    text: body.text.trim(),
+    defaultAccountId: resolvedAccountId,
+  });
 
-    if (
-      draft.overall_confidence >= threshold &&
-      draft.amount_cents > 0 &&
-      targetAccountId &&
-      draft.type !== 'transfer'
-    ) {
+  const targetAccountId = draft.account_id ?? resolvedAccountId;
+
+  if (
+    draft.overall_confidence >= threshold &&
+    draft.amount_cents > 0 &&
+    targetAccountId &&
+    draft.type !== 'transfer'
+  ) {
+    const draftType = draft.type;
+    // Short transaction 2: persist transaction & update account balance atomically
+    const inserted = await withUserContext(db, userId, async (tx) => {
+      const targetAcc = await assertOwnedAccount(tx, userId, targetAccountId);
+      if (targetAcc.isArchived) {
+        throw unprocessable(
+          'Cannot create transactions in an archived account.',
+          [{ field: 'account_id', message: 'Account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+
       const occurredAt = new Date(draft.occurred_at);
       const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
       const txId = generateUuidV7();
-      const quickIdempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
       if (draft.category_id) {
-        await assertOwnedCategory(tx, userId, draft.category_id, draft.type);
+        await assertOwnedCategory(tx, userId, draft.category_id, draftType);
       }
 
-      const [inserted] = await tx
+      const [row] = await tx
         .insert(transactions)
         .values({
           id: txId,
           userId,
           accountId: targetAccountId,
           categoryId: draft.category_id ?? null,
-          type: draft.type,
+          type: draftType,
           amountCents: draft.amount_cents,
-          currency: draft.currency,
+          currency: targetAcc.currency.trim(),
           occurredAt,
           occurredOn,
           description: draft.description,
@@ -778,7 +831,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
         })
         .returning();
 
-      if (!inserted) throw new Error('Failed to create quick transaction');
+      if (!row) throw new Error('Failed to create quick transaction');
 
       const signedDelta = getSignedDelta(draft.type, draft.amount_cents);
       await tx
@@ -789,18 +842,14 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
         })
         .where(and(eq(accounts.id, targetAccountId), eq(accounts.userId, userId)));
 
-      return { status: 'created' as const, transaction: inserted, draft };
-    }
+      return row;
+    });
 
-    return { status: 'needs_confirmation' as const, draft };
-  });
-
-  if (outcome.status === 'created') {
     return c.json(
       {
         status: 'created' as const,
-        transaction: serializeTransaction(outcome.transaction),
-        draft: outcome.draft,
+        transaction: serializeTransaction(inserted),
+        draft,
       },
       201,
     );
@@ -809,7 +858,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
   return c.json(
     {
       status: 'needs_confirmation' as const,
-      draft: outcome.draft,
+      draft,
     },
     200,
   );
@@ -1172,9 +1221,12 @@ transactionRoutes.openapi(recategorizeRoute, async (c) => {
       transaction: updatedTx!,
       feedbackId: feedback.feedbackId,
       suggestedRule: feedback.suggestedRule,
-      embeddingText: existing.merchantName
-        ? `${existing.merchantName} ${existing.description}`
-        : existing.description,
+      embeddingText: buildEmbeddingText({
+        description: existing.description,
+        merchantName: existing.merchantName,
+        amountCents: existing.amountCents,
+        type: existing.type,
+      }),
     };
   });
 

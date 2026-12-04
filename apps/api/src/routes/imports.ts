@@ -1,4 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
+import { bodyLimit } from 'hono/body-limit';
 import {
   accounts,
   and,
@@ -10,6 +11,7 @@ import {
   withUserContext,
 } from '@fin4ncy/db';
 import {
+  createProblemDetails,
   generateUuidV7,
   normalizeDescription,
   type TransactionDraft,
@@ -24,6 +26,7 @@ import { assertOwnedAccount, assertOwnedCategory } from '../lib/ownership.js';
 import { getSignedDelta } from '../lib/transfers.js';
 import { requireAuth } from '../middleware/auth.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
+import { rateLimit } from '../middleware/rate-limit.js';
 import { extractReceiptDraft } from '../modules/ai/index.js';
 import { enqueueReceiptOcrJob } from '../worker/queues.js';
 import { createRouter } from '../types.js';
@@ -86,6 +89,25 @@ function serializeImportJob(job: typeof importJobs.$inferSelect) {
   };
 }
 
+const aiUploadRateLimit = rateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'ai' });
+const receiptBodyLimit = bodyLimit({
+  maxSize: 11 * 1024 * 1024, // 10 MB file + multipart overhead
+  onError: (c) =>
+    c.json(
+      createProblemDetails({
+        type: 'https://api.fin4ncy.app/errors/payload-too-large',
+        title: 'Payload Too Large',
+        status: 413,
+        detail: 'Receipt upload exceeds the maximum allowed size of 10 MB.',
+        instance: c.req.path,
+        code: 'RECEIPT_TOO_LARGE',
+        trace_id: c.get('traceId'),
+      }),
+      413,
+      { 'Content-Type': 'application/problem+json' },
+    ),
+});
+
 // POST /imports/receipts
 const uploadReceiptRoute = createRoute({
   method: 'post',
@@ -93,6 +115,7 @@ const uploadReceiptRoute = createRoute({
   tags: ['Imports', 'AI'],
   summary: 'Upload receipt image for async OCR extraction (202 Accepted)',
   security: [{ bearerAuth: [] }],
+  middleware: [aiUploadRateLimit, receiptBodyLimit] as const,
   request: {
     body: {
       required: true,
@@ -167,7 +190,8 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
   const env = getEnv();
   const shouldProcessInline = env.AI_MOCK_MODE || !env.REDIS_URL;
 
-  const job = await withUserContext(db, userId, async (tx) => {
+  // Short transaction 1: insert pending import_job
+  let job = await withUserContext(db, userId, async (tx) => {
     const [inserted] = await tx
       .insert(importJobs)
       .values({
@@ -183,15 +207,20 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
       .returning();
 
     if (!inserted) throw new Error('Failed to create import job');
+    return inserted;
+  });
 
-    if (shouldProcessInline) {
-      const drafts = await extractReceiptDraft(tx, {
-        userId,
-        bytes,
-        mimeType: file.type || 'image/jpeg',
-        qrCodeText,
-      });
+  if (shouldProcessInline) {
+    // Item 22: Run external OCR extraction OUTSIDE db.transaction
+    const drafts = await extractReceiptDraft(db, {
+      userId,
+      bytes,
+      mimeType: file.type || 'image/jpeg',
+      qrCodeText,
+    });
 
+    // Short transaction 2: persist extracted drafts
+    job = await withUserContext(db, userId, async (tx) => {
       const [updated] = await tx
         .update(importJobs)
         .set({
@@ -202,13 +231,9 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
         .where(eq(importJobs.id, importJobId))
         .returning();
 
-      return updated ?? inserted;
-    }
-
-    return inserted;
-  });
-
-  if (!shouldProcessInline) {
+      return updated ?? job;
+    });
+  } else {
     await enqueueReceiptOcrJob({
       userId,
       importJobId: job.id,

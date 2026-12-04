@@ -15,6 +15,7 @@ export interface ExtractReceiptDraftInput {
   bytes: Uint8Array;
   mimeType: string;
   qrCodeText?: string | null;
+  runDb?: <T>(fn: (tx: DbExecutor) => Promise<T>) => Promise<T>;
 }
 
 const visionReceiptSchema = z.object({
@@ -121,6 +122,10 @@ export async function extractReceiptDraft(
   input: ExtractReceiptDraftInput,
 ): Promise<TransactionDraft[]> {
   const now = new Date();
+  const runCategorization = (params: Parameters<typeof categorizeTransaction>[1]) =>
+    input.runDb
+      ? input.runDb((tx) => categorizeTransaction(tx, params))
+      : categorizeTransaction(db, params);
 
   // Priority 1: NFC-e QR Code deterministic shortcut
   if (input.qrCodeText) {
@@ -128,7 +133,7 @@ export async function extractReceiptDraft(
     if (nfce) {
       const categorization =
         nfce.amountCents > 0
-          ? await categorizeTransaction(db, {
+          ? await runCategorization({
               userId: input.userId,
               description: nfce.description,
               merchantName: nfce.merchantName,
@@ -171,20 +176,35 @@ export async function extractReceiptDraft(
     }
   }
 
-  // Priority 2: Vision LLM (when live key is present and circuit is closed)
+  // Priority 2: Vision LLM (or explicit AI_MOCK_MODE=true demo draft)
+  const isExplicitMock = process.env.AI_MOCK_MODE === 'true';
   const config = resolveLlmConfig();
-  let merchantName = 'Supermercado Central';
-  let description = 'Compra via recibo (Supermercado Central)';
-  let amountCents = 12490;
-  let occurredAt = now.toISOString();
-  let ocrConfidence = 0.86;
 
-  if (!config.isMock && config.apiKey && aiCircuitBreaker.canExecute('balanced')) {
+  let merchantName = '';
+  let description = '';
+  let amountCents = 0;
+  let occurredAt = now.toISOString();
+  let ocrConfidence = 0;
+
+  if (isExplicitMock) {
+    merchantName = 'Supermercado Central';
+    description = 'Compra via recibo (Supermercado Central)';
+    amountCents = 12490;
+    ocrConfidence = 0.86;
+  } else {
+    if (!config.apiKey) {
+      throw new Error('Receipt OCR provider not configured (missing LLM API key).');
+    }
+    if (!aiCircuitBreaker.canExecute('balanced')) {
+      throw new Error('Receipt OCR circuit breaker is open.');
+    }
+
     const visionModel = process.env.AI_BALANCED_MODEL?.trim() || config.model;
     const base64Image = Buffer.from(input.bytes).toString('base64');
 
+    let response: Response;
     try {
-      const response = await fetch(`${config.baseUrl}/chat/completions`, {
+      response = await fetch(`${config.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -193,6 +213,7 @@ export async function extractReceiptDraft(
         body: JSON.stringify({
           model: visionModel,
           temperature: 0.1,
+          max_tokens: 512,
           messages: [
             {
               role: 'system',
@@ -234,37 +255,53 @@ export async function extractReceiptDraft(
         }),
         signal: AbortSignal.timeout(12_000),
       });
+    } catch (err) {
+      aiCircuitBreaker.recordFailure('balanced');
+      throw err instanceof Error ? err : new Error('Receipt OCR provider request failed.');
+    }
 
-      if (response.ok) {
-        const payload = (await response.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const raw = payload.choices?.[0]?.message?.content;
-        if (raw) {
-          const parsed = visionReceiptSchema.safeParse(JSON.parse(raw));
-          if (parsed.success) {
-            aiCircuitBreaker.recordSuccess('balanced');
-            merchantName = redactPii(parsed.data.merchant_name);
-            description = redactPii(parsed.data.description);
-            amountCents = parseDecimalToCents(String(parsed.data.raw_total));
-            ocrConfidence = Number(parsed.data.confidence.toFixed(3));
-            if (parsed.data.iso_date) {
-              const dt = new Date(parsed.data.iso_date);
-              if (!Number.isNaN(dt.getTime())) {
-                occurredAt = dt.toISOString();
-              }
-            }
-          }
-        }
-      } else {
-        aiCircuitBreaker.recordFailure('balanced');
-      }
+    if (!response.ok) {
+      aiCircuitBreaker.recordFailure('balanced');
+      throw new Error(`Receipt OCR provider failed with HTTP ${response.status}.`);
+    }
+
+    const payload = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const raw = payload.choices?.[0]?.message?.content;
+    if (!raw) {
+      aiCircuitBreaker.recordFailure('balanced');
+      throw new Error('Receipt OCR provider returned an empty response.');
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
     } catch {
       aiCircuitBreaker.recordFailure('balanced');
+      throw new Error('Receipt OCR provider returned invalid JSON.');
+    }
+
+    const parsed = visionReceiptSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      aiCircuitBreaker.recordFailure('balanced');
+      throw new Error('Receipt OCR provider returned an invalid extraction payload.');
+    }
+
+    aiCircuitBreaker.recordSuccess('balanced');
+    merchantName = redactPii(parsed.data.merchant_name);
+    description = redactPii(parsed.data.description);
+    amountCents = parseDecimalToCents(String(parsed.data.raw_total));
+    ocrConfidence = Number(parsed.data.confidence.toFixed(3));
+    if (parsed.data.iso_date) {
+      const dt = new Date(parsed.data.iso_date);
+      if (!Number.isNaN(dt.getTime())) {
+        occurredAt = dt.toISOString();
+      }
     }
   }
 
-  const categorization = await categorizeTransaction(db, {
+  const categorization = await runCategorization({
     userId: input.userId,
     description,
     merchantName,
