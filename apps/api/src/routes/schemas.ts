@@ -1,10 +1,13 @@
 import { z } from '@hono/zod-openapi';
 import {
   ACCOUNT_TYPES,
+  AI_MESSAGE_ROLES,
   BUDGET_PERIOD_TYPES,
   CATEGORIZATION_SOURCES,
   CATEGORY_KINDS,
   DEFAULT_CURRENCY,
+  IMPORT_JOB_STATUSES,
+  IMPORT_JOB_TYPES,
   RULE_MATCH_FIELDS,
   RULE_MATCH_OPERATORS,
   TRANSACTION_TYPES,
@@ -44,6 +47,38 @@ export const CategorizationSourceSchema = z.enum(CATEGORIZATION_SOURCES);
 export const RuleMatchFieldSchema = z.enum(RULE_MATCH_FIELDS);
 export const RuleMatchOperatorSchema = z.enum(RULE_MATCH_OPERATORS);
 export const BudgetPeriodTypeSchema = z.enum(BUDGET_PERIOD_TYPES);
+export const ImportJobTypeSchema = z.enum(IMPORT_JOB_TYPES);
+export const ImportJobStatusSchema = z.enum(IMPORT_JOB_STATUSES);
+export const AiMessageRoleSchema = z.enum(AI_MESSAGE_ROLES);
+
+export const TransactionDraftSchema = z
+  .object({
+    description: z.string(),
+    merchant_name: z.string().nullable().optional(),
+    amount_cents: z.number().int().min(0),
+    currency: CurrencySchema,
+    type: TransactionTypeSchema,
+    occurred_at: z.string(),
+    account_id: UuidSchema.nullable().optional(),
+    category_id: UuidSchema.nullable().optional(),
+    confidence_score: z.number().nullable().optional(),
+    categorization_source: CategorizationSourceSchema.optional(),
+    overall_confidence: z.number().min(0).max(1),
+    uncertain_fields: z.array(z.string()),
+    rationale: z.string().optional(),
+    raw_input: z.string().optional(),
+  })
+  .openapi('TransactionDraft');
+
+export const CopilotCitationSchema = z
+  .object({
+    transaction_id: UuidSchema,
+    description: z.string(),
+    amount_cents: z.number().int(),
+    occurred_at: z.string(),
+    category_name: z.string().optional(),
+  })
+  .openapi('CopilotCitation');
 
 export const ProblemDetailsSchema = z
   .object({

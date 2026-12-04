@@ -1,19 +1,27 @@
 import { browser } from '$app/environment';
 import {
   DEFAULT_CURRENCY,
+  formatCents,
   generateUuidV7,
   normalizeDescription,
-  type CategorizationSource
+  parseDecimalToCents,
+  type CategorizationSource,
+  type CopilotCitation,
+  type CopilotSseEvent,
+  type TransactionDraft
 } from '@fin4ncy/shared';
 import { ApiError, apiClient, setAccessToken } from '$lib/api/client';
 import type {
   Account,
+  AiConversation,
+  AiMessage,
   AnalyticsSummary,
   BudgetWithProgress,
   CategorizationRule,
   Category,
   CategoryBreakdownItem,
   CreateTransactionInput,
+  ImportJob,
   SuggestedRule,
   Transaction,
   UserProfile
@@ -28,6 +36,7 @@ import {
   DEMO_RULES,
   DEMO_USER
 } from './demo-data';
+import { outbox } from './outbox.svelte';
 import { toast } from './toast.svelte';
 
 const DEMO_STORAGE_KEY = 'fin4ncy:demo-mode';
@@ -52,6 +61,8 @@ class AppStore {
   transactions = $state<Transaction[]>([]);
   rules = $state<CategorizationRule[]>([]);
   budgets = $state<BudgetWithProgress[]>([]);
+  conversations = $state<AiConversation[]>([]);
+  private demoMessages = new Map<string, AiMessage[]>();
   private demoBudgetSpecs = $state([...DEMO_BUDGET_SPECS]);
   private demoCorrectionCounts = new Map<string, number>();
 
@@ -207,6 +218,13 @@ class AppStore {
   async bootstrap(): Promise<void> {
     if (this.bootstrapped || !browser) return;
     this.loading = true;
+
+    void outbox.init(async (entry) => {
+      if (this.isDemoMode) return;
+      await apiClient.createTransaction(entry.payload, entry.idempotency_key);
+      await this.refreshAllFromApi();
+    });
+
     try {
       if (localStorage.getItem(DEMO_STORAGE_KEY) === '1') {
         this.loadDemoDataset();
@@ -243,6 +261,25 @@ class AppStore {
     this.transactions = createDemoTransactions();
     this.rules = DEMO_RULES.map((r) => ({ ...r }));
     this.demoBudgetSpecs = DEMO_BUDGET_SPECS.map((b) => ({ ...b }));
+    const demoConvId = '01950000-0000-7000-8000-000000009001';
+    this.conversations = [
+      {
+        id: demoConvId,
+        title: 'Resumo financeiro do mês',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      }
+    ];
+    this.demoMessages.set(demoConvId, [
+      {
+        id: '01950000-0000-7000-8000-000000009002',
+        conversation_id: demoConvId,
+        role: 'assistant',
+        content:
+          'Olá! Sou o Copiloto do fin4ncy. Pergunte sobre seus gastos por categoria, compare meses ou acompanhe seus orçamentos — todas as contas são 100% determinísticas.',
+        created_at: new Date().toISOString()
+      }
+    ]);
     this.recomputeDemoBudgets();
   }
 
@@ -384,6 +421,14 @@ class AppStore {
       return;
     }
 
+    if (!outbox.isOnline) {
+      await outbox.enqueue(input, idempotencyKey);
+      toast.info('Salvo offline na fila', {
+        description: 'Será sincronizado automaticamente quando a conexão voltar.'
+      });
+      return;
+    }
+
     try {
       const saved = await apiClient.createTransaction(input, idempotencyKey);
       this.transactions = this.transactions.map((t) => (t.id === optimisticTx.id ? saved : t));
@@ -392,12 +437,343 @@ class AppStore {
       });
       void this.refreshAllFromApi();
     } catch (err) {
+      if (err instanceof ApiError && err.problem.code === 'NETWORK_ERROR') {
+        await outbox.enqueue(input, idempotencyKey);
+        toast.info('Sem conexão — salvo na fila offline', {
+          description: 'O lançamento será enviado automaticamente ao reconectar.'
+        });
+        return;
+      }
       this.transactions = prevTransactions;
       this.accounts = prevAccounts;
       const msg = err instanceof ApiError ? err.problem.detail : 'Erro ao salvar lançamento.';
       toast.error('Falha ao salvar lançamento', msg);
       throw err;
     }
+  }
+
+  async syncOutboxNow(): Promise<void> {
+    if (this.isDemoMode) {
+      await outbox.clear();
+      toast.success('Fila sincronizada (Modo Demo)');
+      return;
+    }
+    const res = await outbox.syncAll(async (entry) => {
+      await apiClient.createTransaction(entry.payload, entry.idempotency_key);
+    });
+    if (res.synced > 0) {
+      await this.refreshAllFromApi();
+      toast.success(`${res.synced} lançamento(s) sincronizado(s)!`);
+    } else if (res.failed > 0) {
+      toast.error('Falha ao sincronizar fila', 'Verifique sua conexão e tente novamente.');
+    }
+  }
+
+  // ---- Phase 2: Multimodal Parsing (Text, Voice & Receipt OCR) ----
+
+  private parseNaturalTextLocally(text: string, accountId?: string | null): TransactionDraft {
+    const lower = text.toLowerCase();
+    const isIncome = /\b(recebi|salario|salário|freela|ganhei|pix recebido)\b/i.test(lower);
+    const isTransfer = /\b(transferi|transferencia|transferência)\b/i.test(lower);
+    const type = isTransfer ? 'transfer' : isIncome ? 'income' : 'expense';
+
+    // Extrai valor monetário em centavos inteiros
+    const amountMatch = text.match(/(?:r\$\s*)?(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})|\d+(?:[.,]\d{1,2})?)/i);
+    let amountCents = 0;
+    if (amountMatch?.[1]) {
+      try {
+        amountCents = Math.abs(parseDecimalToCents(amountMatch[1]));
+      } catch {
+        amountCents = 0;
+      }
+    }
+
+    // Data relativa (ontem / anteontem / hoje)
+    const date = new Date();
+    if (/\bontem\b/i.test(lower)) date.setDate(date.getDate() - 1);
+    else if (/\banteontem\b/i.test(lower)) date.setDate(date.getDate() - 2);
+
+    // Resolve conta por pista (crédito / cartão / débito / pix)
+    let resolvedAccountId = accountId ?? null;
+    if (!resolvedAccountId) {
+      if (/\b(credito|crédito|cartao|cartão)\b/i.test(lower)) {
+        resolvedAccountId =
+          this.accounts.find((a) => a.type === 'credit_card')?.id ?? this.accounts[0]?.id ?? null;
+      } else {
+        resolvedAccountId =
+          this.accounts.find((a) => a.type === 'checking')?.id ?? this.accounts[0]?.id ?? null;
+      }
+    }
+
+    // Limpa palavras auxiliares para descrição legível
+    const cleaned = text
+      .replace(/(?:r\$\s*)?\d{1,3}(?:\.\d{3})*(?:,\d{1,2})|\d+(?:[.,]\d{1,2})?/gi, '')
+      .replace(/\b(gastei|paguei|comprei|recebi|no|na|nos|nas|de|do|da|em|com|ontem|hoje|anteontem|credito|crédito|debito|débito|cartao|cartão|reais|real)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const description = cleaned
+      ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+      : text.trim().slice(0, 60);
+
+    const suggestion = type === 'transfer' ? null : this.suggestCategoryLocally(text);
+    const uncertainFields: string[] = [];
+    if (amountCents <= 0) uncertainFields.push('amount_cents');
+    if (!suggestion) uncertainFields.push('category_id');
+    if (!resolvedAccountId) uncertainFields.push('account_id');
+
+    const overallConfidence =
+      uncertainFields.length === 0
+        ? Math.min(0.95, suggestion?.confidence ?? 0.9)
+        : Math.max(0.45, 0.85 - uncertainFields.length * 0.2);
+
+    return {
+      description,
+      merchant_name: description.split(' ').slice(0, 2).join(' '),
+      amount_cents: amountCents,
+      currency: this.user?.default_currency ?? DEFAULT_CURRENCY,
+      type,
+      occurred_at: date.toISOString(),
+      account_id: resolvedAccountId,
+      category_id: suggestion?.categoryId ?? null,
+      confidence_score: suggestion?.confidence ?? null,
+      categorization_source: suggestion?.source ?? 'uncategorized',
+      overall_confidence: overallConfidence,
+      uncertain_fields: uncertainFields,
+      raw_input: text
+    };
+  }
+
+  async parseNaturalText(text: string, accountId?: string | null): Promise<TransactionDraft> {
+    if (this.isDemoMode) {
+      return this.parseNaturalTextLocally(text, accountId);
+    }
+    try {
+      return await apiClient.parseTransactionText({ text, account_id: accountId ?? null });
+    } catch (err) {
+      if (err instanceof ApiError && err.problem.code === 'NETWORK_ERROR') {
+        return this.parseNaturalTextLocally(text, accountId);
+      }
+      throw err;
+    }
+  }
+
+  async parseVoiceAudio(audio: Blob, accountId?: string | null): Promise<TransactionDraft> {
+    if (this.isDemoMode) {
+      await new Promise((r) => setTimeout(r, 450));
+      return this.parseNaturalTextLocally(
+        'Paguei 64,90 na farmácia no crédito hoje',
+        accountId
+      );
+    }
+    return apiClient.parseTransactionAudio(audio, { account_id: accountId ?? null });
+  }
+
+  async uploadAndPollReceipt(
+    file: Blob,
+    filename: string,
+    onStatus?: (status: ImportJob['status']) => void
+  ): Promise<ImportJob> {
+    if (this.isDemoMode) {
+      onStatus?.('processing');
+      await new Promise((r) => setTimeout(r, 650));
+      const draft = this.parseNaturalTextLocally('Supermercado Pão de Açúcar 184,50 hoje');
+      const job: ImportJob = {
+        id: generateUuidV7(),
+        job_type: 'receipt',
+        status: 'ready_for_review',
+        file_name: filename,
+        extracted_drafts: [draft],
+        created_at: new Date().toISOString()
+      };
+      onStatus?.('ready_for_review');
+      return job;
+    }
+
+    let job = await apiClient.uploadReceipt(file, { filename });
+    onStatus?.(job.status);
+
+    let attempts = 0;
+    while ((job.status === 'pending' || job.status === 'processing') && attempts < 20) {
+      await new Promise((r) => setTimeout(r, 900));
+      job = await apiClient.getImportJob(job.id);
+      onStatus?.(job.status);
+      attempts += 1;
+    }
+
+    return job;
+  }
+
+  async confirmReceiptImport(
+    importId: string,
+    drafts: TransactionDraft[],
+    accountId?: string | null
+  ): Promise<void> {
+    if (this.isDemoMode) {
+      for (const draft of drafts) {
+        await this.createTransaction({
+          account_id: accountId ?? draft.account_id ?? this.accounts[0]?.id ?? '',
+          category_id: draft.category_id ?? null,
+          type: draft.type,
+          amount_cents: draft.amount_cents,
+          currency: draft.currency,
+          description: draft.description,
+          merchant_name: draft.merchant_name ?? null,
+          occurred_at: draft.occurred_at
+        });
+      }
+      return;
+    }
+
+    await apiClient.confirmImportJob(importId, { drafts, account_id: accountId ?? null });
+    await this.refreshAllFromApi();
+    toast.success('Recibo confirmado e lançado no extrato!');
+  }
+
+  // ---- Phase 2: AI Copilot (SSE Streaming + Demo Fallback) ----
+
+  async loadConversations(): Promise<AiConversation[]> {
+    if (this.isDemoMode) {
+      return this.conversations;
+    }
+    const list = await apiClient.listConversations();
+    this.conversations = list;
+    return list;
+  }
+
+  async createConversation(title?: string): Promise<AiConversation> {
+    if (this.isDemoMode) {
+      const conv: AiConversation = {
+        id: generateUuidV7(),
+        title: title?.trim() || 'Nova conversa',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
+      this.conversations = [conv, ...this.conversations];
+      this.demoMessages.set(conv.id, []);
+      return conv;
+    }
+    const conv = await apiClient.createConversation(title);
+    this.conversations = [conv, ...this.conversations];
+    return conv;
+  }
+
+  async loadConversationMessages(conversationId: string): Promise<AiMessage[]> {
+    if (this.isDemoMode) {
+      return this.demoMessages.get(conversationId) ?? [];
+    }
+    return apiClient.listConversationMessages(conversationId);
+  }
+
+  async sendCopilotMessage(
+    conversationId: string,
+    content: string,
+    onEvent: (event: CopilotSseEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (!this.isDemoMode) {
+      await apiClient.streamConversationMessage(conversationId, content, onEvent, signal);
+      return;
+    }
+
+    // Simulação determinística fiel ao protocolo SSE em Modo Demo
+    const q = content.toLowerCase();
+    const isBudget = /orçamento|orcamento|limite/i.test(q);
+    const isCompare = /compare|comparar|anterior|passado/i.test(q);
+    const toolName = isBudget
+      ? 'get_budget_status'
+      : isCompare
+        ? 'compare_months'
+        : 'get_spending_by_category';
+
+    const userMsg: AiMessage = {
+      id: generateUuidV7(),
+      conversation_id: conversationId,
+      role: 'user',
+      content,
+      created_at: new Date().toISOString()
+    };
+    const existing = this.demoMessages.get(conversationId) ?? [];
+    this.demoMessages.set(conversationId, [...existing, userMsg]);
+
+    const toolId = generateUuidV7();
+    onEvent({ event: 'tool_call', data: { id: toolId, name: toolName, arguments: { month: this.selectedMonth } } });
+    await new Promise((r) => setTimeout(r, 320));
+    if (signal?.aborted) return;
+
+    onEvent({
+      event: 'tool_result',
+      data: { id: toolId, name: toolName, summary: 'Consulta SQL determinística concluída', ok: true }
+    });
+
+    const currency = this.summary.currency;
+    let replyText = '';
+    let citedTxs: Transaction[] = [];
+
+    if (isBudget) {
+      const lines = this.budgets.map(
+        (b) =>
+          `• ${b.name}: ${formatCents(b.spent_cents, currency)} de ${formatCents(b.limit_cents, currency)} (${b.percentage_used}%)`
+      );
+      replyText = `Aqui está o status atual dos seus orçamentos:\n\n${lines.join('\n')}\n\nTodos os cálculos foram agregados diretamente dos seus lançamentos.`;
+      citedTxs = this.transactions.filter((t) => t.type === 'expense').slice(0, 3);
+    } else if (isCompare) {
+      const currentExp = this.summary.expense_cents;
+      const prevExp = Math.round(currentExp * 1.12);
+      const diff = prevExp - currentExp;
+      replyText = `Neste mês você registrou ${formatCents(currentExp, currency)} em despesas contra ${formatCents(prevExp, currency)} no mês anterior — uma redução estimada de ${formatCents(diff, currency)} (-10,7%).\n\nReceitas acumuladas: ${formatCents(this.summary.income_cents, currency)} (saldo líquido positivo de ${formatCents(this.summary.net_cents, currency)}).`;
+      citedTxs = this.transactions.filter((t) => t.type === 'expense').slice(0, 3);
+    } else {
+      const foodCat = this.topExpenseCategories.find((c) => /alimenta/i.test(c.category_name)) ?? this.topExpenseCategories[0];
+      if (foodCat) {
+        replyText = `Sua maior categoria de despesa no período é **${foodCat.category_name}**, somando ${formatCents(foodCat.total_cents, currency)} (${foodCat.percentage}% do total de ${formatCents(this.summary.expense_cents, currency)} em despesas).\n\nAbaixo estão os lançamentos citados que compõem esse valor:`;
+      } else {
+        replyText = `Você totaliza ${formatCents(this.summary.expense_cents, currency)} em despesas e ${formatCents(this.summary.income_cents, currency)} em receitas no mês.`;
+      }
+      citedTxs = this.transactions.filter((t) => t.type === 'expense').slice(0, 4);
+    }
+
+    const tokens = replyText.split(/(\s+)/);
+    for (const chunk of tokens) {
+      if (signal?.aborted) return;
+      onEvent({ event: 'token', data: { delta: chunk } });
+      await new Promise((r) => setTimeout(r, 18));
+    }
+
+    const citations: CopilotCitation[] = citedTxs.map((tx) => ({
+      transaction_id: tx.id,
+      description: tx.description,
+      amount_cents: tx.amount_cents,
+      occurred_at: tx.occurred_at,
+      category_name: this.getCategoryLabel(tx.category_id)
+    }));
+
+    if (citations.length > 0) {
+      onEvent({ event: 'citations', data: { citations } });
+    }
+
+    const assistantMsgId = generateUuidV7();
+    this.demoMessages.set(conversationId, [
+      ...(this.demoMessages.get(conversationId) ?? []),
+      {
+        id: assistantMsgId,
+        conversation_id: conversationId,
+        role: 'assistant',
+        content: replyText,
+        citations,
+        tool_calls: [{ id: toolId, name: toolName, ok: true }],
+        model: 'DeepSeek-V4.1-Flash-1017 (demo)',
+        created_at: new Date().toISOString()
+      }
+    ]);
+
+    onEvent({
+      event: 'done',
+      data: {
+        message_id: assistantMsgId,
+        conversation_id: conversationId,
+        model: 'DeepSeek-V4.1-Flash-1017 (demo)'
+      }
+    });
   }
 
   async recategorizeTransaction(transactionId: string, categoryId: string): Promise<void> {

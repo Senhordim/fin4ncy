@@ -1,12 +1,18 @@
 import type {
   AccountType,
+  AiMessageRole,
   BudgetPeriodType,
   CategorizationSource,
   CategoryKind,
+  CopilotCitation,
+  CopilotSseEvent,
   EntrySource,
+  ImportJobStatus,
+  ImportJobType,
   ProblemDetails,
   RuleMatchField,
   RuleMatchOperator,
+  TransactionDraft,
   TransactionStatus,
   TransactionType,
   TransferDirection
@@ -150,4 +156,52 @@ export interface CursorPage<T> {
   next_cursor: string | null;
 }
 
-export type { ProblemDetails };
+export interface QuickTransactionResponse {
+  status: 'created' | 'needs_confirmation';
+  transaction?: Transaction;
+  draft: TransactionDraft;
+}
+
+export interface ImportJob {
+  id: string;
+  job_type: ImportJobType;
+  status: ImportJobStatus;
+  file_name?: string | null;
+  extracted_drafts?: TransactionDraft[] | null;
+  error_message?: string | null;
+  created_at: string;
+  confirmed_at?: string | null;
+}
+
+export interface ConfirmImportResponse {
+  import_job: ImportJob;
+  transactions: Transaction[];
+}
+
+export interface AiConversation {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AiMessage {
+  id: string;
+  conversation_id: string;
+  role: AiMessageRole;
+  content: string;
+  citations?: CopilotCitation[] | null;
+  tool_calls?: Array<{ id?: string; name: string; summary?: string; ok?: boolean }> | null;
+  model?: string | null;
+  created_at: string;
+}
+
+export type {
+  AiMessageRole,
+  CopilotCitation,
+  CopilotSseEvent,
+  ImportJobStatus,
+  ImportJobType,
+  ProblemDetails,
+  TransactionDraft
+};

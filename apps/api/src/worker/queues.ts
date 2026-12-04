@@ -1,6 +1,7 @@
 import { Queue, type ConnectionOptions } from 'bullmq';
 
 export const AI_EMBEDDINGS_QUEUE = 'ai-embeddings';
+export const RECEIPT_OCR_QUEUE = 'receipt-ocr';
 
 export interface EmbeddingJobPayload {
   userId: string;
@@ -8,7 +9,16 @@ export interface EmbeddingJobPayload {
   text: string;
 }
 
+export interface ReceiptOcrJobPayload {
+  userId: string;
+  importJobId: string;
+  fileKey: string;
+  fileMime: string;
+  qrCodeText?: string | null;
+}
+
 let embeddingsQueue: Queue<EmbeddingJobPayload> | null = null;
+let receiptOcrQueue: Queue<ReceiptOcrJobPayload> | null = null;
 
 /**
  * Parses `REDIS_URL` (or `REDIS_HOST`/`REDIS_PORT`) into BullMQ `ConnectionOptions`
@@ -79,9 +89,56 @@ export async function enqueueEmbeddingJob(payload: EmbeddingJobPayload): Promise
   });
 }
 
+function getReceiptOcrQueue(): Queue<ReceiptOcrJobPayload> | null {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
+    return null;
+  }
+
+  const connection = resolveRedisConnection();
+  if (!connection) {
+    return null;
+  }
+
+  if (!receiptOcrQueue) {
+    receiptOcrQueue = new Queue<ReceiptOcrJobPayload>(RECEIPT_OCR_QUEUE, {
+      connection,
+      defaultJobOptions: {
+        attempts: 3,
+        backoff: {
+          type: 'exponential',
+          delay: 1000,
+        },
+        removeOnComplete: 1000,
+        removeOnFail: 500,
+      },
+    });
+  }
+
+  return receiptOcrQueue;
+}
+
+/**
+ * Enqueues an asynchronous job to extract transaction drafts from an uploaded receipt
+ * stored in Tigris/local storage. Safe no-op when `REDIS_URL` is unset or in tests.
+ */
+export async function enqueueReceiptOcrJob(payload: ReceiptOcrJobPayload): Promise<void> {
+  const queue = getReceiptOcrQueue();
+  if (!queue) {
+    return;
+  }
+
+  await queue.add('extract-receipt', payload, {
+    jobId: `receipt-ocr-${payload.importJobId}`,
+  });
+}
+
 export async function closeQueues(): Promise<void> {
   if (embeddingsQueue) {
     await embeddingsQueue.close();
     embeddingsQueue = null;
+  }
+  if (receiptOcrQueue) {
+    await receiptOcrQueue.close();
+    receiptOcrQueue = null;
   }
 }

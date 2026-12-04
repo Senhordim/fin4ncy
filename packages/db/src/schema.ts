@@ -24,14 +24,19 @@ import {
 } from 'drizzle-orm/pg-core';
 import type {
   AccountType,
+  AiMessageRole,
   BudgetPeriodType,
   CategorizationSource,
   CategoryKind,
+  CopilotCitation,
   EntrySource,
   FeedbackAction,
+  ImportJobStatus,
+  ImportJobType,
   RuleCreator,
   RuleMatchField,
   RuleMatchOperator,
+  TransactionDraft,
   TransactionStatus,
   TransactionType,
   TransferDirection,
@@ -541,6 +546,97 @@ export const idempotencyKeys = pgTable(
 );
 
 // ---------------------------------------------------------------------------
+// 11. import_jobs (Phase 2 — async receipts OCR & CSV/OFX/PDF imports)
+// ---------------------------------------------------------------------------
+export const importJobs = pgTable(
+  'import_jobs',
+  {
+    id: uuid('id').primaryKey(), // UUIDv7
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    jobType: varchar('job_type', { length: 16 }).$type<ImportJobType>().notNull(),
+    status: varchar('status', { length: 24 })
+      .$type<ImportJobStatus>()
+      .notNull()
+      .default('pending'),
+    fileKey: text('file_key'),
+    fileMime: varchar('file_mime', { length: 128 }),
+    originalFilename: varchar('original_filename', { length: 255 }),
+    extractedDrafts: jsonb('extracted_drafts')
+      .$type<TransactionDraft[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    errorMessage: text('error_message'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_import_jobs_user_status_created').on(table.userId, table.status, table.createdAt),
+    check('chk_import_jobs_job_type', sql`${table.jobType} IN ('receipt', 'csv', 'ofx', 'pdf')`),
+    check(
+      'chk_import_jobs_status',
+      sql`${table.status} IN ('pending', 'processing', 'ready_for_review', 'confirmed', 'failed')`,
+    ),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// 12. ai_conversations & ai_messages (Phase 2 — Financial Copilot)
+// ---------------------------------------------------------------------------
+export const aiConversations = pgTable(
+  'ai_conversations',
+  {
+    id: uuid('id').primaryKey(), // UUIDv7
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 160 }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_ai_conversations_user_updated')
+      .on(table.userId, table.updatedAt)
+      .where(sql`${table.deletedAt} IS NULL`),
+  ],
+);
+
+export const aiMessages = pgTable(
+  'ai_messages',
+  {
+    id: uuid('id').primaryKey(), // UUIDv7
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => aiConversations.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    role: varchar('role', { length: 16 }).$type<AiMessageRole>().notNull(),
+    content: text('content').notNull(),
+    toolCalls: jsonb('tool_calls').$type<Record<string, unknown>[] | null>(),
+    citations: jsonb('citations')
+      .$type<CopilotCitation[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    model: varchar('model', { length: 64 }),
+    promptTokens: integer('prompt_tokens'),
+    completionTokens: integer('completion_tokens'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_ai_messages_user_conv_created').on(
+      table.userId,
+      table.conversationId,
+      table.createdAt,
+    ),
+    check('chk_ai_messages_role', sql`${table.role} IN ('user', 'assistant', 'tool')`),
+  ],
+);
+
+// ---------------------------------------------------------------------------
 // Exported Schema Map & Inferred Entity Types
 // ---------------------------------------------------------------------------
 export const schema = {
@@ -555,6 +651,9 @@ export const schema = {
   budgets,
   aiFeedbackEvents,
   idempotencyKeys,
+  importJobs,
+  aiConversations,
+  aiMessages,
 };
 
 export type User = typeof users.$inferSelect;
@@ -589,3 +688,12 @@ export type NewAiFeedbackEvent = typeof aiFeedbackEvents.$inferInsert;
 
 export type IdempotencyKey = typeof idempotencyKeys.$inferSelect;
 export type NewIdempotencyKey = typeof idempotencyKeys.$inferInsert;
+
+export type ImportJob = typeof importJobs.$inferSelect;
+export type NewImportJob = typeof importJobs.$inferInsert;
+
+export type AiConversation = typeof aiConversations.$inferSelect;
+export type NewAiConversation = typeof aiConversations.$inferInsert;
+
+export type AiMessage = typeof aiMessages.$inferSelect;
+export type NewAiMessage = typeof aiMessages.$inferInsert;

@@ -214,12 +214,61 @@ export function categorizeWithHeuristic(input: LlmCategorizeInput): LlmCategoriz
   };
 }
 
-function isMockMode(): boolean {
-  return (
-    process.env.AI_MOCK_MODE === 'true' ||
-    !process.env.OPENAI_API_KEY ||
-    process.env.NODE_ENV === 'test'
-  );
+export const DEFAULT_LLM_PROVIDER = 'deepseek';
+export const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
+export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+export const DEFAULT_LLM_MODEL = 'DeepSeek-V4.1-Flash-1017';
+
+export interface ResolvedLlmConfig {
+  provider: 'deepseek' | 'openai';
+  baseUrl: string;
+  apiKey: string | null;
+  model: string;
+  isMock: boolean;
+}
+
+/**
+ * Resolves the active LLM provider configuration.
+ * Defaults to DeepSeek (`DeepSeek-V4.1-Flash-1017` at `https://api.deepseek.com/v1`),
+ * supports optional OpenAI configuration, and falls back to mock/heuristic mode when
+ * `AI_MOCK_MODE=true` or no API key is present.
+ */
+export function resolveLlmConfig(
+  env: Record<string, string | undefined> = process.env,
+): ResolvedLlmConfig {
+  const explicitProvider = env.AI_PROVIDER?.trim().toLowerCase();
+  const deepseekKey = env.DEEPSEEK_API_KEY?.trim() || null;
+  const openaiKey = env.OPENAI_API_KEY?.trim() || null;
+
+  const useOpenAi =
+    explicitProvider === 'openai' || (!explicitProvider && !deepseekKey && Boolean(openaiKey));
+
+  const provider: 'deepseek' | 'openai' = useOpenAi ? 'openai' : DEFAULT_LLM_PROVIDER;
+  const apiKey = provider === 'openai' ? openaiKey : deepseekKey;
+  const baseUrl = (
+    provider === 'openai'
+      ? (env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_BASE_URL)
+      : (env.DEEPSEEK_BASE_URL?.trim() || DEFAULT_DEEPSEEK_BASE_URL)
+  ).replace(/\/+$/, '');
+
+  const model =
+    env.AI_FAST_MODEL?.trim() ||
+    env.AI_LLM_MODEL?.trim() ||
+    (provider === 'openai' ? env.OPENAI_FAST_MODEL?.trim() || 'gpt-4o-mini' : DEFAULT_LLM_MODEL);
+
+  const mockFlag = env.AI_MOCK_MODE?.trim().toLowerCase();
+  const isMock =
+    mockFlag === 'true' ||
+    !apiKey ||
+    (env.NODE_ENV === 'test' && mockFlag !== 'false');
+
+  return {
+    provider,
+    baseUrl,
+    apiKey,
+    model,
+    isMock,
+  };
 }
 
 /**
@@ -236,7 +285,8 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
     };
   }
 
-  if (isMockMode()) {
+  const config = resolveLlmConfig();
+  if (config.isMock || !config.apiKey) {
     return categorizeWithHeuristic(input);
   }
 
@@ -270,19 +320,15 @@ export async function categorizeWithLlm(input: LlmCategorizeInput): Promise<LlmC
           .join('\n')}\n`
       : '';
 
-  const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const model = process.env.OPENAI_FAST_MODEL ?? 'gpt-4o-mini';
-  const apiKey = process.env.OPENAI_API_KEY;
-
   try {
-    const response = await fetch(`${baseUrl}/chat/completions`, {
+    const response = await fetch(`${config.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
-        model,
+        model: config.model,
         temperature: 0.1,
         messages: [
           {

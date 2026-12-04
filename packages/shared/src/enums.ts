@@ -58,4 +58,29 @@ export type BudgetPeriodType = (typeof BUDGET_PERIOD_TYPES)[number];
 export const FEEDBACK_ACTIONS = ['corrected', 'confirmed', 'rule_created'] as const;
 export type FeedbackAction = (typeof FEEDBACK_ACTIONS)[number];
 
+export const IMPORT_JOB_TYPES = ['receipt', 'csv', 'ofx', 'pdf'] as const;
+export type ImportJobType = (typeof IMPORT_JOB_TYPES)[number];
+
+export const IMPORT_JOB_STATUSES = [
+  'pending',
+  'processing',
+  'ready_for_review',
+  'confirmed',
+  'failed',
+] as const;
+export type ImportJobStatus = (typeof IMPORT_JOB_STATUSES)[number];
+
+export const AI_MESSAGE_ROLES = ['user', 'assistant', 'tool'] as const;
+export type AiMessageRole = (typeof AI_MESSAGE_ROLES)[number];
+
+export const COPILOT_SSE_EVENT_TYPES = [
+  'tool_call',
+  'tool_result',
+  'token',
+  'citations',
+  'done',
+  'error',
+] as const;
+export type CopilotSseEventType = (typeof COPILOT_SSE_EVENT_TYPES)[number];
+
 export const DEFAULT_AI_CONFIDENCE_THRESHOLD = 0.85 as const;

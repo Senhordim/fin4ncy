@@ -277,14 +277,14 @@ A inteligência proativa transforma o fin4ncy de um registrador passivo em um as
 
 ### 6.1 Model Routing (Roteamento por Complexidade)
 
-O backend acessa provedores através de um **AI Provider Adapter** desacoplado (sem vendor lock-in), roteando cada caso de uso para o menor modelo que atende à barra de qualidade:
+O backend acessa provedores através de um **AI Provider Adapter** OpenAI-compatible desacoplado (sem vendor lock-in), adotando **DeepSeek (`DeepSeek-V4.1-Flash-1017`, em `https://api.deepseek.com/v1`)** como provedor/modelo padrão e roteando cada caso de uso conforme complexidade e modalidade:
 
-| Tier | Perfil de Modelo (Exemplos) | Casos de Uso | Alvo de Latência | Estratégia de Fallback |
+| Tier | Modelo Padrão / Alternativas | Casos de Uso | Alvo de Latência | Estratégia de Fallback |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1 — Fast / Economy** | Gemini 2.5 Flash-Lite, GPT-4o-mini, Claude Haiku | Camada 3 de categorização, parsing de texto natural, redação de resumos curtos. | p95 < 800 ms | Fallback para segundo provedor Tier 1; em indisponibilidade total, marca `needs_review = true`. |
-| **Tier 2 — Balanced / Multimodal** | Gemini 2.5 Flash, GPT-4o | Vision LLM de recibos/PDFs, Copiloto padrão com tool-calling, STT multimodal. | TTFT < 1,2 s | Fallback cross-provider mantendo mesmo JSON Schema de tools. |
-| **Tier 3 — Reasoning / Strong** | Gemini 2.5 Pro, Claude Sonnet | Análises complexas multi-etapa no Copiloto (roteado dinamicamente quando a pergunta exige múltiplos cruzamentos ou planejamento). | TTFT < 2,0 s | Downgrade automático para Tier 2 em caso de latência alta ou quota. |
-| **Embeddings** | `text-embedding-3-small` / `gemini-embedding-001` (dimensão fixa, ex.: 768 ou 1536) | Memória semântica por usuário em `pgvector`. | p95 < 150 ms | Enfileiramento assíncrono com retry exponencial. |
+| **Tier 1 — Fast / Economy (Padrão)** | **DeepSeek `DeepSeek-V4.1-Flash-1017`** (`AI_PROVIDER=deepseek`, `DEEPSEEK_BASE_URL=https://api.deepseek.com/v1`); opcional: GPT-4o-mini / Gemini 2.5 Flash-Lite | Camada 3 de categorização, parsing de texto natural, redação de resumos curtos. | p95 < 800 ms | Fallback para provedor secundário OpenAI-compatible ou heurística/mock em dev; em indisponibilidade total, marca `needs_review = true`. |
+| **Tier 2 — Balanced / Tool-Calling & Multimodal** | **DeepSeek `DeepSeek-V4.1-Flash-1017`** (Copiloto com tool-calling); opcional multimodal: Gemini 2.5 Flash / GPT-4o (Vision/STT) | Copiloto padrão com tool-calling, Vision LLM de recibos/PDFs, STT multimodal. | TTFT < 1,2 s | Fallback cross-provider mantendo o mesmo JSON Schema de tools. |
+| **Tier 3 — Reasoning / Strong** | DeepSeek Reasoning / Gemini 2.5 Pro / Claude Sonnet | Análises complexas multi-etapa no Copiloto (roteado dinamicamente quando a pergunta exige múltiplos cruzamentos ou planejamento). | TTFT < 2,0 s | Downgrade automático para `DeepSeek-V4.1-Flash-1017` em caso de latência alta ou quota. |
+| **Embeddings** | `text-embedding-3-small` / `gemini-embedding-001` (dimensão fixa 1536; fallback determinístico em `AI_MOCK_MODE=true`) | Memória semântica por usuário em `pgvector`. | p95 < 150 ms | Enfileiramento assíncrono com retry exponencial. |
 
 ### 6.2 Estratégia de Caching
 

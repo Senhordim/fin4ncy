@@ -6,12 +6,14 @@ import { getAllowedOrigins, getEnv } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
 import { rateLimit } from './middleware/rate-limit.js';
 import { accountRoutes } from './routes/accounts.js';
+import { aiCopilotRoutes } from './routes/ai-copilot.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { authRoutes } from './routes/auth.js';
 import { budgetRoutes } from './routes/budgets.js';
 import { ruleRoutes } from './routes/categorization-rules.js';
 import { categoryRoutes } from './routes/categories.js';
 import { healthRoutes } from './routes/health.js';
+import { importRoutes } from './routes/imports.js';
 import { tagRoutes } from './routes/tags.js';
 import { transactionRoutes } from './routes/transactions.js';
 import { createRouter } from './types.js';
@@ -79,6 +81,8 @@ export function createApp(options: CreateAppOptions = {}) {
   app.route('/api/v1/transactions', transactionRoutes);
   app.route('/api/v1/budgets', budgetRoutes);
   app.route('/api/v1/analytics', analyticsRoutes);
+  app.route('/api/v1/imports', importRoutes);
+  app.route('/api/v1/ai', aiCopilotRoutes);
 
   // OpenAPI 3.1 JSON document
   app.doc31('/api/v1/openapi.json', {

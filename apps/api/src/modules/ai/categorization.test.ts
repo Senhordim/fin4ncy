@@ -14,6 +14,9 @@ import {
   matchDeterministicRule,
   recordCategorizationFeedback,
   redactPii,
+  resolveLlmConfig,
+  DEFAULT_DEEPSEEK_BASE_URL,
+  DEFAULT_LLM_MODEL,
   type DeterministicRule,
 } from './index.js';
 import { AI_EMBEDDINGS_QUEUE, enqueueEmbeddingJob } from '../../worker/queues.js';
@@ -482,6 +485,50 @@ describe('recordCategorizationFeedback & suggestedRule detection', () => {
     });
 
     expect(suggestion).toBeNull();
+  });
+});
+
+describe('resolveLlmConfig (DeepSeek default provider)', () => {
+  it('defaults to DeepSeek with DeepSeek-V4.1-Flash-1017 and mock mode when no API key is set', () => {
+    const cfg = resolveLlmConfig({});
+    expect(cfg.provider).toBe('deepseek');
+    expect(cfg.baseUrl).toBe(DEFAULT_DEEPSEEK_BASE_URL);
+    expect(cfg.model).toBe(DEFAULT_LLM_MODEL);
+    expect(cfg.model).toBe('DeepSeek-V4.1-Flash-1017');
+    expect(cfg.apiKey).toBeNull();
+    expect(cfg.isMock).toBe(true);
+  });
+
+  it('activates DeepSeek live mode when DEEPSEEK_API_KEY is present and AI_MOCK_MODE is false', () => {
+    const cfg = resolveLlmConfig({
+      DEEPSEEK_API_KEY: 'sk-deepseek-test',
+      AI_MOCK_MODE: 'false',
+    });
+    expect(cfg.provider).toBe('deepseek');
+    expect(cfg.baseUrl).toBe('https://api.deepseek.com/v1');
+    expect(cfg.model).toBe('DeepSeek-V4.1-Flash-1017');
+    expect(cfg.apiKey).toBe('sk-deepseek-test');
+    expect(cfg.isMock).toBe(false);
+  });
+
+  it('respects AI_MOCK_MODE=true even when DEEPSEEK_API_KEY is configured', () => {
+    const cfg = resolveLlmConfig({
+      DEEPSEEK_API_KEY: 'sk-deepseek-test',
+      AI_MOCK_MODE: 'true',
+    });
+    expect(cfg.isMock).toBe(true);
+  });
+
+  it('supports optional OpenAI provider configuration', () => {
+    const cfg = resolveLlmConfig({
+      AI_PROVIDER: 'openai',
+      OPENAI_API_KEY: 'sk-openai-test',
+      AI_MOCK_MODE: 'false',
+    });
+    expect(cfg.provider).toBe('openai');
+    expect(cfg.baseUrl).toBe('https://api.openai.com/v1');
+    expect(cfg.apiKey).toBe('sk-openai-test');
+    expect(cfg.isMock).toBe(false);
   });
 });
 

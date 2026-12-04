@@ -29,7 +29,9 @@ import { requireAuth } from '../middleware/auth.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import {
   categorizeTransaction,
+  parseTransactionText,
   recordCategorizationFeedback,
+  transcribeAudio,
 } from '../modules/ai/index.js';
 import { enqueueEmbeddingJob } from '../worker/queues.js';
 import { createRouter } from '../types.js';
@@ -39,6 +41,7 @@ import {
   CursorPaginationSchema,
   ErrorResponses,
   PositiveCentsSchema,
+  TransactionDraftSchema,
   TransactionTypeSchema,
   UuidSchema,
 } from './schemas.js';
@@ -470,6 +473,299 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
   });
 
   return c.json({ data: serializeTransaction(created) }, 201);
+});
+
+// POST /transactions/parse (natural language text or audio -> TransactionDraft)
+const parseTransactionRoute = createRoute({
+  method: 'post',
+  path: '/parse',
+  tags: ['Transactions', 'AI'],
+  summary: 'Parse natural language text or audio into a structured TransactionDraft',
+  security: [{ bearerAuth: [] }],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            text: z.string().min(1).max(500),
+            account_id: UuidSchema.optional(),
+          }),
+        },
+        'multipart/form-data': {
+          schema: z.object({
+            audio: z.any().optional(),
+            text: z.string().optional(),
+            account_id: UuidSchema.optional(),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: 'Parsed transaction draft',
+      content: {
+        'application/json': {
+          schema: z.object({ data: TransactionDraftSchema }),
+        },
+      },
+    },
+    422: ErrorResponses[422],
+  },
+});
+
+transactionRoutes.openapi(parseTransactionRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const contentType = c.req.header('content-type') ?? '';
+
+  let text = '';
+  let accountId: string | null = null;
+
+  if (contentType.includes('multipart/form-data')) {
+    const formBody = await c.req.parseBody();
+    const audioField = formBody.audio;
+    const textField = formBody.text;
+    const accountField = formBody.account_id;
+
+    if (typeof accountField === 'string' && accountField.trim()) {
+      const parsedUuid = UuidSchema.safeParse(accountField.trim());
+      if (!parsedUuid.success) {
+        throw unprocessable('Invalid account_id UUID.', [
+          { field: 'account_id', message: 'Must be a valid UUID' },
+        ]);
+      }
+      accountId = parsedUuid.data;
+    }
+
+    if (audioField && typeof audioField !== 'string' && 'arrayBuffer' in audioField) {
+      const file = audioField as File;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.byteLength === 0) {
+        throw unprocessable('Audio file cannot be empty.', [
+          { field: 'audio', message: 'Audio file is empty' },
+        ]);
+      }
+      const transcription = await transcribeAudio({
+        bytes,
+        mimeType: file.type || 'audio/webm',
+        filename: file.name,
+      });
+      text = transcription.text;
+    } else if (typeof textField === 'string' && textField.trim()) {
+      text = textField.trim();
+    } else {
+      throw unprocessable('Either audio file or text must be provided.', [
+        { field: 'audio', message: 'Provide an audio file or text field' },
+      ]);
+    }
+  } else {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        text: z.string().min(1).max(500),
+        account_id: UuidSchema.optional(),
+      })
+      .safeParse(raw);
+    if (!parsed.success) {
+      throw unprocessable(
+        'Invalid parse payload.',
+        parsed.error.issues.map((i) => ({ field: i.path.join('.') || 'body', message: i.message })),
+      );
+    }
+    text = parsed.data.text.trim();
+    accountId = parsed.data.account_id ?? null;
+  }
+
+  const draft = await withUserContext(db, userId, async (tx) => {
+    return parseTransactionText(tx, {
+      userId,
+      text,
+      defaultAccountId: accountId,
+    });
+  });
+
+  return c.json({ data: draft }, 200);
+});
+
+// POST /transactions/quick (natural language -> auto-create if confident, else needs_confirmation)
+const quickTransactionRoute = createRoute({
+  method: 'post',
+  path: '/quick',
+  tags: ['Transactions', 'AI'],
+  summary: 'Quick-add transaction from natural language text (creates if confident, otherwise returns draft)',
+  security: [{ bearerAuth: [] }],
+  middleware: [idempotencyMiddleware] as const,
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            text: z.string().min(1).max(500),
+            account_id: UuidSchema.optional(),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: 'Draft requires user confirmation',
+      content: {
+        'application/json': {
+          schema: z.object({
+            status: z.literal('needs_confirmation'),
+            draft: TransactionDraftSchema,
+          }),
+        },
+      },
+    },
+    201: {
+      description: 'Transaction created automatically',
+      content: {
+        'application/json': {
+          schema: z.object({
+            status: z.literal('created'),
+            transaction: TransactionSchema,
+            draft: TransactionDraftSchema,
+          }),
+        },
+      },
+    },
+    422: ErrorResponses[422],
+  },
+});
+
+transactionRoutes.openapi(quickTransactionRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const body = c.req.valid('json');
+
+  const outcome = await withUserContext(db, userId, async (tx) => {
+    const [userRow] = await tx
+      .select({ aiConfidenceThreshold: users.aiConfidenceThreshold })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    const threshold = userRow?.aiConfidenceThreshold
+      ? Number(userRow.aiConfidenceThreshold)
+      : DEFAULT_AI_CONFIDENCE_THRESHOLD;
+
+    let resolvedAccountId: string | null = body.account_id ?? null;
+    if (resolvedAccountId) {
+      const [acc] = await tx
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.id, resolvedAccountId),
+            eq(accounts.userId, userId),
+            isNull(accounts.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (!acc) {
+        throw unprocessable('Account not found.', [
+          { field: 'account_id', message: 'Account does not exist' },
+        ]);
+      }
+    } else {
+      const [firstAcc] = await tx
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.userId, userId),
+            eq(accounts.isArchived, false),
+            isNull(accounts.deletedAt),
+          ),
+        )
+        .limit(1);
+      resolvedAccountId = firstAcc?.id ?? null;
+    }
+
+    const draft = await parseTransactionText(tx, {
+      userId,
+      text: body.text.trim(),
+      defaultAccountId: resolvedAccountId,
+    });
+
+    const targetAccountId = draft.account_id ?? resolvedAccountId;
+
+    if (
+      draft.overall_confidence >= threshold &&
+      draft.amount_cents > 0 &&
+      targetAccountId &&
+      draft.type !== 'transfer'
+    ) {
+      const occurredAt = new Date(draft.occurred_at);
+      const occurredOn = occurredAt.toISOString().slice(0, 10);
+      const txId = generateUuidV7();
+
+      const [inserted] = await tx
+        .insert(transactions)
+        .values({
+          id: txId,
+          userId,
+          accountId: targetAccountId,
+          categoryId: draft.category_id ?? null,
+          type: draft.type,
+          amountCents: draft.amount_cents,
+          currency: draft.currency,
+          occurredAt,
+          occurredOn,
+          description: draft.description,
+          normalizedDescription: normalizeDescription(draft.description),
+          merchantName: draft.merchant_name ?? null,
+          entrySource: 'natural_language',
+          categorizationSource: draft.categorization_source ?? 'ai_llm',
+          confidenceScore:
+            draft.confidence_score !== undefined && draft.confidence_score !== null
+              ? draft.confidence_score.toFixed(3)
+              : draft.overall_confidence.toFixed(3),
+          aiRationale: draft.rationale ?? null,
+          needsReview: false,
+        })
+        .returning();
+
+      if (!inserted) throw new Error('Failed to create quick transaction');
+
+      const signedDelta = getSignedDelta(draft.type, draft.amount_cents);
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(accounts.id, targetAccountId));
+
+      return { status: 'created' as const, transaction: inserted, draft };
+    }
+
+    return { status: 'needs_confirmation' as const, draft };
+  });
+
+  if (outcome.status === 'created') {
+    return c.json(
+      {
+        status: 'created' as const,
+        transaction: serializeTransaction(outcome.transaction),
+        draft: outcome.draft,
+      },
+      201,
+    );
+  }
+
+  return c.json(
+    {
+      status: 'needs_confirmation' as const,
+      draft: outcome.draft,
+    },
+    200,
+  );
 });
 
 // GET /transactions/:id

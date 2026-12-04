@@ -11,7 +11,8 @@
     "start": "node dist/server.js",
     "start:worker": "node dist/infra/queue/worker.js",
     "db:migrate": "tsx src/infra/db/migrate.ts",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:evals": "vitest run src/modules/ai/evals.test.ts"
   },
   "dependencies": {
     "@fin4ncy/db": "workspace:*",

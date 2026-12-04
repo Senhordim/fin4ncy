@@ -229,6 +229,10 @@ kill_timeout = 30
   LOG_LEVEL = "info"
   REDIS_HOST = "fin4ncy-redis.internal"
   REDIS_PORT = "6379"
+  AI_PROVIDER = "deepseek"
+  AI_FAST_MODEL = "DeepSeek-V4.1-Flash-1017"
+  AI_BALANCED_MODEL = "DeepSeek-V4.1-Flash-1017"
+  DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
   # Set DATABASE_SSL = "false" only when using Unmanaged Fly PG over 6PN
   DATABASE_SSL = "true"
 
@@ -386,7 +390,7 @@ flyctl secrets set -a fin4ncy-api \
   REDIS_PASSWORD="<strong-random-32-bytes>" \
   JWT_PRIVATE_KEY_PEM="$(cat jwt_ed25519_private.pem)" \
   JWT_PUBLIC_KEY_PEM="$(cat jwt_ed25519_public.pem)" \
-  GEMINI_API_KEY="..." \
+  DEEPSEEK_API_KEY="..." \
   OPENAI_API_KEY="..." \
   SENTRY_DSN="..." \
   CORS_ALLOWED_ORIGINS="https://app.fin4ncy.app"

@@ -38,6 +38,12 @@ const envSchema = z.object({
     .enum(['true', 'false'])
     .default('true')
     .transform((v) => v === 'true'),
+  AI_PROVIDER: z.enum(['deepseek', 'openai', 'gemini']).default('deepseek'),
+  DEEPSEEK_API_KEY: z.string().optional(),
+  DEEPSEEK_BASE_URL: z.string().url().default('https://api.deepseek.com/v1'),
+  AI_FAST_MODEL: z.string().default('DeepSeek-V4.1-Flash-1017'),
+  AI_BALANCED_MODEL: z.string().default('DeepSeek-V4.1-Flash-1017'),
+  OPENAI_API_KEY: z.string().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

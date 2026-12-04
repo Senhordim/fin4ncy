@@ -118,6 +118,7 @@ flyctl secrets set -a fin4ncy-api \
   REDIS_PASSWORD="<mesma-senha-do-fin4ncy-redis>" \
   JWT_ACCESS_SECRET="$(openssl rand -hex 32)" \
   REFRESH_TOKEN_SECRET="$(openssl rand -hex 32)" \
+  DEEPSEEK_API_KEY="..." \
   CORS_ALLOWED_ORIGINS="https://app.fin4ncy.app"
 
 # 4) Frontend SvelteKit PWA

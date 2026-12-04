@@ -1,15 +1,21 @@
 import { browser } from '$app/environment';
 import { env } from '$env/dynamic/public';
-import { generateUuidV7, type ProblemDetails } from '@fin4ncy/shared';
+import { generateUuidV7, type CopilotSseEvent, type ProblemDetails, type TransactionDraft } from '@fin4ncy/shared';
+import { readCopilotSseStream } from './sse';
 import type {
   Account,
+  AiConversation,
+  AiMessage,
   AnalyticsSummary,
   AuthResponse,
   BudgetWithProgress,
   CategorizationRule,
   Category,
+  ConfirmImportResponse,
   CreateTransactionInput,
   CursorPage,
+  ImportJob,
+  QuickTransactionResponse,
   RecategorizeResponse,
   Transaction,
   UserProfile
@@ -320,5 +326,156 @@ export const apiClient = {
   async getSummary(month?: string): Promise<AnalyticsSummary> {
     const qs = month ? `?month=${encodeURIComponent(month)}` : '';
     return request<AnalyticsSummary>(`/analytics/summary${qs}`);
+  },
+
+  // Phase 2 — Multimodal Parsing & Quick Create
+  async parseTransactionText(input: {
+    text: string;
+    account_id?: string | null;
+  }): Promise<TransactionDraft> {
+    return request<TransactionDraft>('/transactions/parse', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  },
+
+  async parseTransactionAudio(
+    audio: Blob,
+    options?: { filename?: string; account_id?: string | null }
+  ): Promise<TransactionDraft> {
+    const form = new FormData();
+    form.append('audio', audio, options?.filename ?? 'voice-note.webm');
+    if (options?.account_id) {
+      form.append('account_id', options.account_id);
+    }
+    return request<TransactionDraft>('/transactions/parse', {
+      method: 'POST',
+      body: form
+    });
+  },
+
+  async quickCreateTransaction(
+    input: { text: string; account_id?: string | null },
+    idempotencyKey?: string
+  ): Promise<QuickTransactionResponse> {
+    return request<QuickTransactionResponse>('/transactions/quick', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      idempotent: true,
+      idempotencyKey
+    });
+  },
+
+  // Phase 2 — Receipt OCR Imports
+  async uploadReceipt(
+    file: Blob,
+    options?: { filename?: string; qrCode?: string }
+  ): Promise<ImportJob> {
+    const form = new FormData();
+    form.append('file', file, options?.filename ?? 'receipt.webp');
+    if (options?.qrCode) {
+      form.append('qr_code', options.qrCode);
+    }
+    return request<ImportJob>('/imports/receipts', {
+      method: 'POST',
+      body: form
+    });
+  },
+
+  async getImportJob(importId: string): Promise<ImportJob> {
+    return request<ImportJob>(`/imports/${importId}`);
+  },
+
+  async confirmImportJob(
+    importId: string,
+    input?: { drafts?: TransactionDraft[]; account_id?: string | null }
+  ): Promise<ConfirmImportResponse> {
+    return request<ConfirmImportResponse>(`/imports/${importId}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify(input ?? {})
+    });
+  },
+
+  // Phase 2 — AI Copilot Conversations & SSE Streaming
+  async listConversations(): Promise<AiConversation[]> {
+    const res = await request<{ data?: AiConversation[] } | AiConversation[]>('/ai/conversations');
+    return Array.isArray(res) ? res : (res.data ?? []);
+  },
+
+  async createConversation(title?: string): Promise<AiConversation> {
+    return request<AiConversation>('/ai/conversations', {
+      method: 'POST',
+      body: JSON.stringify(title ? { title } : {})
+    });
+  },
+
+  async listConversationMessages(conversationId: string): Promise<AiMessage[]> {
+    const res = await request<{ data?: AiMessage[] } | AiMessage[]>(
+      `/ai/conversations/${conversationId}/messages`
+    );
+    return Array.isArray(res) ? res : (res.data ?? []);
+  },
+
+  async streamConversationMessage(
+    conversationId: string,
+    content: string,
+    onEvent: (event: CopilotSseEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const url = `${getApiBaseUrl()}/ai/conversations/${conversationId}/messages`;
+
+    const doFetch = async () => {
+      const headers = new Headers({
+        Accept: 'text/event-stream',
+        'Content-Type': 'application/json'
+      });
+      if (accessToken) {
+        headers.set('Authorization', `Bearer ${accessToken}`);
+      }
+      return fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ content }),
+        credentials: 'include',
+        signal
+      });
+    };
+
+    let res: Response;
+    try {
+      res = await doFetch();
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      throw new ApiError({
+        type: 'https://fin4ncy.app/problems/network-error',
+        title: 'Sem conexão com a API',
+        status: 0,
+        detail: 'Não foi possível conectar ao Copiloto SSE.',
+        code: 'NETWORK_ERROR'
+      });
+    }
+
+    if (res.status === 401) {
+      const newToken = await tryRefreshAccessToken();
+      if (newToken) {
+        res = await doFetch();
+      }
+    }
+
+    if (!res.ok) {
+      throw new ApiError(await parseProblemDetails(res));
+    }
+
+    if (!res.body) {
+      throw new ApiError({
+        type: 'https://fin4ncy.app/problems/stream-unavailable',
+        title: 'Stream indisponível',
+        status: 502,
+        detail: 'A resposta do Copiloto não retornou um stream legível.',
+        code: 'STREAM_UNAVAILABLE'
+      });
+    }
+
+    await readCopilotSseStream(res.body, onEvent, signal);
   }
 };

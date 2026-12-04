@@ -40,3 +40,8 @@ jobs:
 
       - name: Unit tests
         run: pnpm test
+
+      - name: AI Evals Gate (deterministic / mock mode)
+        run: pnpm --filter @fin4ncy/api test:evals
+        env:
+          AI_MOCK_MODE: "true"

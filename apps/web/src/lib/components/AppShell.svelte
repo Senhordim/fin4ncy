@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import {
+    Bot,
     Eye,
     EyeOff,
     Home,
@@ -13,11 +14,14 @@
     PanelLeftOpen,
     PieChart,
     Plus,
+    RefreshCw,
     Sparkles,
     Sun,
-    Tags
+    Tags,
+    WifiOff
   } from 'lucide-svelte';
   import { app } from '$lib/stores/app.svelte';
+  import { outbox } from '$lib/stores/outbox.svelte';
   import { theme } from '$lib/stores/theme.svelte';
   import { cn } from '$lib/utils';
   import Badge from './ui/Badge.svelte';
@@ -28,9 +32,12 @@
   const navItems = [
     { href: '/', label: 'Início', icon: Home },
     { href: '/transactions', label: 'Extrato', icon: ListOrdered },
+    { href: '/copilot', label: 'Copiloto', icon: Bot },
     { href: '/budgets', label: 'Orçamentos', icon: PieChart },
     { href: '/categories', label: 'Categorias', icon: Tags }
   ] as const;
+
+  const showSyncStatus = $derived(!outbox.isOnline || outbox.pendingCount > 0);
 
   const pathname = $derived(page.url.pathname);
 
@@ -120,6 +127,67 @@
     </nav>
 
     <div class="border-t border-border/60 p-3 space-y-2">
+      {#if showSyncStatus}
+        <div
+          class={cn(
+            'rounded-xl border px-3 py-2 text-xs',
+            !outbox.isOnline
+              ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+              : 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-300',
+            app.sidebarCollapsed && 'px-1.5 text-center'
+          )}
+        >
+          {#if app.sidebarCollapsed}
+            <button
+              type="button"
+              onclick={() => app.syncOutboxNow()}
+              disabled={outbox.syncing || !outbox.isOnline || outbox.pendingCount === 0}
+              title={!outbox.isOnline
+                ? `Offline (${outbox.pendingCount} na fila)`
+                : `${outbox.pendingCount} pendente(s) — sincronizar agora`}
+              class="mx-auto flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer disabled:opacity-60"
+            >
+              {#if !outbox.isOnline}
+                <WifiOff class="h-4 w-4" />
+              {:else}
+                <RefreshCw class={cn('h-4 w-4', outbox.syncing && 'animate-spin')} />
+              {/if}
+            </button>
+          {:else}
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 font-semibold min-w-0">
+                {#if !outbox.isOnline}
+                  <WifiOff class="h-3.5 w-3.5 shrink-0" />
+                  <span class="truncate">Offline</span>
+                {:else}
+                  <RefreshCw class={cn('h-3.5 w-3.5 shrink-0', outbox.syncing && 'animate-spin')} />
+                  <span class="truncate">Fila local</span>
+                {/if}
+              </div>
+              {#if outbox.pendingCount > 0}
+                <Badge variant="review" class="text-[10px] px-1.5 py-0">
+                  {outbox.pendingCount}
+                </Badge>
+              {/if}
+            </div>
+            {#if outbox.pendingCount > 0}
+              <p class="mt-1 text-[11px] opacity-85">
+                {outbox.pendingCount} lançamento(s) aguardando envio.
+              </p>
+              <button
+                type="button"
+                onclick={() => app.syncOutboxNow()}
+                disabled={outbox.syncing || !outbox.isOnline}
+                class="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-background/80 px-2.5 py-1.5 text-[11px] font-semibold text-foreground shadow-2xs transition hover:bg-background disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw class={cn('h-3 w-3', outbox.syncing && 'animate-spin')} />
+                {outbox.syncing ? 'Sincronizando...' : 'Sincronizar agora'}
+              </button>
+            {/if}
+          {/if}
+        </div>
+      {/if}
+
       {#if app.isDemoMode && !app.sidebarCollapsed}
         <div class="rounded-xl bg-indigo-500/10 px-3 py-2 text-xs text-indigo-700 dark:text-indigo-300">
           <div class="flex items-center gap-1.5 font-semibold">
@@ -185,6 +253,16 @@
       </a>
 
       <div class="flex items-center gap-1">
+        <a
+          href="/categories"
+          aria-label="Categorias"
+          class={cn(
+            'inline-flex h-11 w-11 items-center justify-center rounded-xl hover:bg-accent',
+            isActive('/categories') ? 'text-primary' : 'text-muted-foreground'
+          )}
+        >
+          <Tags class="h-5 w-5" />
+        </a>
         <button
           type="button"
           onclick={() => (app.hideValues = !app.hideValues)}
@@ -219,6 +297,45 @@
         </button>
       </div>
     </header>
+
+    <!-- Offline / Outbox Pending Banner (Mobile & Tablet) -->
+    {#if showSyncStatus}
+      <div
+        role="status"
+        class={cn(
+          'flex items-center justify-between gap-2 border-b px-4 py-2 text-xs md:hidden',
+          !outbox.isOnline
+            ? 'border-amber-500/30 bg-amber-500/12 text-amber-900 dark:text-amber-200'
+            : 'border-sky-500/30 bg-sky-500/12 text-sky-900 dark:text-sky-200'
+        )}
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          {#if !outbox.isOnline}
+            <WifiOff class="h-4 w-4 shrink-0" />
+            <span class="truncate font-medium">
+              Offline{outbox.pendingCount > 0 ? ` • ${outbox.pendingCount} pendente(s)` : ''}
+            </span>
+          {:else}
+            <RefreshCw class={cn('h-4 w-4 shrink-0', outbox.syncing && 'animate-spin')} />
+            <span class="truncate font-medium">
+              {outbox.pendingCount} lançamento(s) na fila
+            </span>
+          {/if}
+        </div>
+
+        {#if outbox.pendingCount > 0}
+          <button
+            type="button"
+            onclick={() => app.syncOutboxNow()}
+            disabled={outbox.syncing || !outbox.isOnline}
+            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-background/85 px-2.5 py-1 text-[11px] font-semibold text-foreground shadow-2xs disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw class={cn('h-3 w-3', outbox.syncing && 'animate-spin')} />
+            {outbox.syncing ? 'Sincronizando...' : 'Sincronizar'}
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     <!-- Page Content -->
     <main
@@ -276,6 +393,17 @@
       </div>
 
       <a
+        href="/copilot"
+        class={cn(
+          'flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium transition-colors',
+          isActive('/copilot') ? 'text-primary' : 'text-muted-foreground'
+        )}
+      >
+        <Bot class="h-5 w-5" />
+        <span>Copiloto</span>
+      </a>
+
+      <a
         href="/budgets"
         class={cn(
           'flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium transition-colors',
@@ -284,17 +412,6 @@
       >
         <PieChart class="h-5 w-5" />
         <span>Orçamentos</span>
-      </a>
-
-      <a
-        href="/categories"
-        class={cn(
-          'flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium transition-colors',
-          isActive('/categories') ? 'text-primary' : 'text-muted-foreground'
-        )}
-      >
-        <Tags class="h-5 w-5" />
-        <span>Categorias</span>
       </a>
     </div>
   </nav>
