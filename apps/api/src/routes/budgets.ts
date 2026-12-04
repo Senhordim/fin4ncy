@@ -6,15 +6,22 @@ import {
   categories,
   eq,
   gte,
-  inArray,
   isNull,
   lte,
   sql,
   transactions,
+  users,
   withUserContext,
+  type DbExecutor,
 } from '@fin4ncy/db';
-import { generateUuidV7 } from '@fin4ncy/shared';
-import { notFound } from '../lib/errors.js';
+import {
+  DEFAULT_TIMEZONE,
+  formatDateInTimezone,
+  generateUuidV7,
+  normalizeMonthToPeriodStart,
+} from '@fin4ncy/shared';
+import { notFound, unprocessable } from '../lib/errors.js';
+import { assertOwnedCategory } from '../lib/ownership.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createRouter } from '../types.js';
 import {
@@ -28,6 +35,8 @@ import {
 
 const budgetRoutes = createRouter();
 budgetRoutes.use('*', requireAuth);
+
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 const BudgetSchema = z
   .object({
@@ -44,17 +53,118 @@ const BudgetSchema = z
   })
   .openapi('Budget');
 
-function getMonthRange(monthParam?: string): { start: string; end: string } {
-  const now = new Date();
-  const [yearStr, monthStr] = monthParam
-    ? monthParam.split('-')
-    : [String(now.getUTCFullYear()), String(now.getUTCMonth() + 1).padStart(2, '0')];
+function getMonthRange(
+  monthOrPeriodStart?: string,
+  timeZone: string = DEFAULT_TIMEZONE,
+): { start: string; end: string } {
+  let start: string;
+  if (monthOrPeriodStart) {
+    try {
+      start = normalizeMonthToPeriodStart(monthOrPeriodStart);
+    } catch {
+      throw unprocessable(
+        `Invalid calendar date or month "${monthOrPeriodStart}".`,
+        [{ field: 'period_start', message: 'Must be a valid YYYY-MM or YYYY-MM-DD calendar date' }],
+      );
+    }
+  } else {
+    start = `${formatDateInTimezone(new Date(), timeZone).slice(0, 7)}-01`;
+  }
+  const [yearStr, monthStr] = start.split('-');
   const year = Number(yearStr);
   const month = Number(monthStr);
-  const start = `${year}-${String(month).padStart(2, '0')}-01`;
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
   const end = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
   return { start, end };
+}
+
+async function computeSpendingMapForPeriod(
+  tx: DbExecutor,
+  userId: string,
+  start: string,
+  end: string,
+): Promise<{
+  totalSpentCents: number;
+  spentByCategory: Map<string, number>;
+  childrenByParent: Map<string, string[]>;
+}> {
+  const [catRows, aggRows] = await Promise.all([
+    tx
+      .select({ id: categories.id, parentId: categories.parentId })
+      .from(categories)
+      .where(and(eq(categories.userId, userId), isNull(categories.deletedAt))),
+    tx
+      .select({
+        categoryId: transactions.categoryId,
+        spent: sql<number>`COALESCE(SUM(${transactions.amountCents}), 0)::bigint`,
+      })
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.userId, userId),
+          eq(transactions.type, 'expense'),
+          isNull(transactions.deletedAt),
+          gte(transactions.occurredOn, start),
+          lte(transactions.occurredOn, end),
+        ),
+      )
+      .groupBy(transactions.categoryId),
+  ]);
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const c of catRows) {
+    if (c.parentId) {
+      const list = childrenByParent.get(c.parentId) ?? [];
+      list.push(c.id);
+      childrenByParent.set(c.parentId, list);
+    }
+  }
+
+  let totalSpentCents = 0;
+  const spentByCategory = new Map<string, number>();
+  for (const row of aggRows) {
+    const amount = Number(row.spent ?? 0);
+    totalSpentCents += amount;
+    if (row.categoryId) {
+      spentByCategory.set(row.categoryId, (spentByCategory.get(row.categoryId) ?? 0) + amount);
+    }
+  }
+
+  return { totalSpentCents, spentByCategory, childrenByParent };
+}
+
+function serializeBudgetWithProgress(
+  b: typeof budgets.$inferSelect,
+  spending: {
+    totalSpentCents: number;
+    spentByCategory: Map<string, number>;
+    childrenByParent: Map<string, string[]>;
+  },
+) {
+  let spentCents = spending.totalSpentCents;
+  if (b.categoryId) {
+    const childIds = spending.childrenByParent.get(b.categoryId) ?? [];
+    spentCents = spending.spentByCategory.get(b.categoryId) ?? 0;
+    for (const childId of childIds) {
+      spentCents += spending.spentByCategory.get(childId) ?? 0;
+    }
+  }
+  const remainingCents = b.limitCents - spentCents;
+  const percentageUsed =
+    b.limitCents > 0 ? Math.round((spentCents / b.limitCents) * 10000) / 100 : 0;
+
+  return {
+    id: b.id,
+    category_id: b.categoryId,
+    period_type: b.periodType,
+    period_start: b.periodStart,
+    currency: b.currency.trim(),
+    limit_cents: b.limitCents,
+    spent_cents: spentCents,
+    remaining_cents: remainingCents,
+    percentage_used: percentageUsed,
+    alert_threshold_pct: b.alertThresholdPct,
+  };
 }
 
 // GET /budgets
@@ -68,7 +178,7 @@ const listRoute = createRoute({
     query: z.object({
       month: z
         .string()
-        .regex(/^\d{4}-\d{2}$/, 'Expected YYYY-MM')
+        .regex(MONTH_RE, 'Expected YYYY-MM with month 01-12')
         .optional(),
     }),
   },
@@ -77,6 +187,7 @@ const listRoute = createRoute({
       description: 'Budgets with progress',
       content: { 'application/json': { schema: z.object({ data: z.array(BudgetSchema) }) } },
     },
+    422: ErrorResponses[422],
   },
 });
 
@@ -84,9 +195,19 @@ budgetRoutes.openapi(listRoute, async (c) => {
   const userId = c.get('userId');
   const db = c.get('db');
   const { month } = c.req.valid('query');
-  const { start, end } = getMonthRange(month);
 
   const items = await withUserContext(db, userId, async (tx) => {
+    let timeZone: string = DEFAULT_TIMEZONE;
+    if (!month) {
+      const [userRow] = await tx
+        .select({ timezone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      timeZone = userRow?.timezone || DEFAULT_TIMEZONE;
+    }
+    const { start, end } = getMonthRange(month, timeZone);
+
     const budgetRows = await tx
       .select()
       .from(budgets)
@@ -99,58 +220,11 @@ budgetRoutes.openapi(listRoute, async (c) => {
       )
       .orderBy(asc(budgets.createdAt));
 
-    const results = [];
-    for (const b of budgetRows) {
-      const spendConditions = [
-        eq(transactions.userId, userId),
-        eq(transactions.type, 'expense'),
-        isNull(transactions.deletedAt),
-        gte(transactions.occurredOn, start),
-        lte(transactions.occurredOn, end),
-      ];
+    if (budgetRows.length === 0) return [];
 
-      if (b.categoryId) {
-        const subcats = await tx
-          .select({ id: categories.id })
-          .from(categories)
-          .where(
-            and(
-              eq(categories.userId, userId),
-              eq(categories.parentId, b.categoryId),
-              isNull(categories.deletedAt),
-            ),
-          );
-        const catIds = [b.categoryId, ...subcats.map((s) => s.id)];
-        spendConditions.push(inArray(transactions.categoryId, catIds));
-      }
-
-      const [agg] = await tx
-        .select({
-          spent: sql<number>`COALESCE(SUM(${transactions.amountCents}), 0)::bigint`,
-        })
-        .from(transactions)
-        .where(and(...spendConditions));
-
-      const spentCents = Number(agg?.spent ?? 0);
-      const remainingCents = b.limitCents - spentCents;
-      const percentageUsed =
-        b.limitCents > 0 ? Math.round((spentCents / b.limitCents) * 10000) / 100 : 0;
-
-      results.push({
-        id: b.id,
-        category_id: b.categoryId,
-        period_type: b.periodType,
-        period_start: b.periodStart,
-        currency: b.currency.trim(),
-        limit_cents: b.limitCents,
-        spent_cents: spentCents,
-        remaining_cents: remainingCents,
-        percentage_used: percentageUsed,
-        alert_threshold_pct: b.alertThresholdPct,
-      });
-    }
-
-    return results;
+    // Single aggregated query instead of N+1 per budget
+    const spending = await computeSpendingMapForPeriod(tx, userId, start, end);
+    return budgetRows.map((b) => serializeBudgetWithProgress(b, spending));
   });
 
   return c.json({ data: items }, 200);
@@ -173,7 +247,7 @@ const createBudgetRoute = createRoute({
             period_type: BudgetPeriodTypeSchema.default('monthly'),
             period_start: z
               .string()
-              .regex(/^\d{4}-\d{2}-\d{2}$/)
+              .regex(/^\d{4}-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?$/)
               .optional(),
             limit_cents: PositiveCentsSchema,
             currency: CurrencySchema.optional(),
@@ -196,9 +270,26 @@ budgetRoutes.openapi(createBudgetRoute, async (c) => {
   const userId = c.get('userId');
   const db = c.get('db');
   const body = c.req.valid('json');
-  const periodStart = body.period_start ?? getMonthRange().start;
+  // Validate explicit period_start before hitting DB so invalid dates (e.g. 2026-02-30) return 422
+  if (body.period_start) {
+    getMonthRange(body.period_start);
+  }
 
-  const created = await withUserContext(db, userId, async (tx) => {
+  const result = await withUserContext(db, userId, async (tx) => {
+    let timeZone: string = DEFAULT_TIMEZONE;
+    if (!body.period_start) {
+      const [userRow] = await tx
+        .select({ timezone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      timeZone = userRow?.timezone || DEFAULT_TIMEZONE;
+    }
+    const { start, end } = getMonthRange(body.period_start, timeZone);
+
+    if (body.category_id) {
+      await assertOwnedCategory(tx, userId, body.category_id, 'expense');
+    }
     const [row] = await tx
       .insert(budgets)
       .values({
@@ -206,34 +297,19 @@ budgetRoutes.openapi(createBudgetRoute, async (c) => {
         userId,
         categoryId: body.category_id ?? null,
         periodType: body.period_type,
-        periodStart,
+        periodStart: start,
         limitCents: body.limit_cents,
         currency: body.currency ?? 'BRL',
         alertThresholdPct: body.alert_threshold_pct,
       })
       .returning();
-    return row;
+
+    if (!row) throw new Error('Failed to create budget');
+    const spending = await computeSpendingMapForPeriod(tx, userId, start, end);
+    return serializeBudgetWithProgress(row, spending);
   });
 
-  if (!created) throw new Error('Failed to create budget');
-
-  return c.json(
-    {
-      data: {
-        id: created.id,
-        category_id: created.categoryId,
-        period_type: created.periodType,
-        period_start: created.periodStart,
-        currency: created.currency.trim(),
-        limit_cents: created.limitCents,
-        spent_cents: 0,
-        remaining_cents: created.limitCents,
-        percentage_used: 0,
-        alert_threshold_pct: created.alertThresholdPct,
-      },
-    },
-    201,
-  );
+  return c.json({ data: result }, 201);
 });
 
 // PATCH /budgets/:id
@@ -241,7 +317,7 @@ const updateBudgetRoute = createRoute({
   method: 'patch',
   path: '/{id}',
   tags: ['Budgets'],
-  summary: 'Update budget limit or alert threshold',
+  summary: 'Update budget limit or alert threshold and return updated spending progress',
   security: [{ bearerAuth: [] }],
   request: {
     params: z.object({ id: UuidSchema }),
@@ -284,28 +360,15 @@ budgetRoutes.openapi(updateBudgetRoute, async (c) => {
       })
       .where(and(eq(budgets.id, id), eq(budgets.userId, userId), isNull(budgets.deletedAt)))
       .returning();
-    return row;
+
+    if (!row) return null;
+    const { start, end } = getMonthRange(row.periodStart);
+    const spending = await computeSpendingMapForPeriod(tx, userId, start, end);
+    return serializeBudgetWithProgress(row, spending);
   });
 
   if (!updated) throw notFound('Budget not found.');
-
-  return c.json(
-    {
-      data: {
-        id: updated.id,
-        category_id: updated.categoryId,
-        period_type: updated.periodType,
-        period_start: updated.periodStart,
-        currency: updated.currency.trim(),
-        limit_cents: updated.limitCents,
-        spent_cents: 0,
-        remaining_cents: updated.limitCents,
-        percentage_used: 0,
-        alert_threshold_pct: updated.alertThresholdPct,
-      },
-    },
-    200,
-  );
+  return c.json({ data: updated }, 200);
 });
 
 // DELETE /budgets/:id

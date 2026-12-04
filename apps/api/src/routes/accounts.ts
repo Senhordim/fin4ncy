@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
-import { accounts, and, asc, eq, isNull, withUserContext } from '@fin4ncy/db';
+import { accounts, and, asc, eq, isNull, transactions, withUserContext } from '@fin4ncy/db';
 import { generateUuidV7 } from '@fin4ncy/shared';
-import { notFound } from '../lib/errors.js';
+import { conflict, notFound } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createRouter } from '../types.js';
 import {
@@ -288,6 +288,7 @@ const deleteRoute = createRoute({
   responses: {
     204: { description: 'Account soft-deleted' },
     404: ErrorResponses[404],
+    409: ErrorResponses[409],
   },
 });
 
@@ -297,6 +298,25 @@ accountRoutes.openapi(deleteRoute, async (c) => {
   const { id } = c.req.valid('param');
 
   const deleted = await withUserContext(db, userId, async (tx) => {
+    const activeTx = await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.accountId, id),
+          eq(transactions.userId, userId),
+          isNull(transactions.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (activeTx.length > 0) {
+      throw conflict(
+        'Cannot delete account with active transactions. Archive it instead.',
+        'ACCOUNT_HAS_TRANSACTIONS',
+      );
+    }
+
     const [row] = await tx
       .update(accounts)
       .set({ deletedAt: new Date(), isArchived: true, updatedAt: new Date() })

@@ -178,7 +178,7 @@ export const COPILOT_TOOL_DEFINITIONS: readonly OpenAiToolDefinition[] = [
 const spendingArgsSchema = z.object({
   start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  account_ids: z.array(z.string()).optional(),
+  account_ids: z.array(z.string().uuid()).optional(),
   type: z.enum(['expense', 'income']).default('expense'),
 });
 
@@ -190,7 +190,7 @@ const compareMonthsArgsSchema = z.object({
 
 const searchTxArgsSchema = z.object({
   query: z.string().max(120).optional(),
-  category_id: z.string().optional(),
+  category_id: z.string().uuid().optional(),
   min_amount_cents: z.number().int().min(0).optional(),
   max_amount_cents: z.number().int().min(0).optional(),
   start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
@@ -199,7 +199,7 @@ const searchTxArgsSchema = z.object({
 });
 
 const budgetArgsSchema = z.object({
-  month: z.string().regex(/^\d{4}-\d{2}$/),
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
 });
 
 const balancesArgsSchema = z.object({
@@ -478,6 +478,28 @@ export async function toolSearchTransactions(
   };
 }
 
+function addDaysIso(isoDate: string, days: number): string {
+  const [yStr, mStr, dStr] = isoDate.split('-');
+  const dt = new Date(
+    Date.UTC(Number.parseInt(yStr ?? '2026', 10), Number.parseInt(mStr ?? '1', 10) - 1, Number.parseInt(dStr ?? '1', 10) + days),
+  );
+  return dt.toISOString().slice(0, 10);
+}
+
+function budgetPeriodBounds(
+  periodType: string | null | undefined,
+  periodStart: string,
+): { start: string; end: string } {
+  if (periodType === 'yearly') {
+    const year = periodStart.slice(0, 4);
+    return { start: `${year}-01-01`, end: `${year}-12-31` };
+  }
+  if (periodType === 'weekly') {
+    return { start: periodStart, end: addDaysIso(periodStart, 6) };
+  }
+  return monthBounds(periodStart.slice(0, 7));
+}
+
 export async function toolGetBudgetStatus(
   db: DbExecutor,
   userId: string,
@@ -487,44 +509,82 @@ export async function toolGetBudgetStatus(
   const bounds = monthBounds(args.month);
   const catNames = await loadCategoryNameMap(db, userId);
 
-  const [userBudgets, monthExpenses] = await Promise.all([
-    db
-      .select({
-        id: budgets.id,
-        categoryId: budgets.categoryId,
-        limitCents: budgets.limitCents,
-        alertThresholdPct: budgets.alertThresholdPct,
-      })
-      .from(budgets)
-      .where(and(eq(budgets.userId, userId), isNull(budgets.deletedAt))),
-    db
-      .select({
-        categoryId: transactions.categoryId,
-        amountCents: transactions.amountCents,
-      })
-      .from(transactions)
-      .where(
-        and(
-          eq(transactions.userId, userId),
-          eq(transactions.type, 'expense'),
-          isNull(transactions.deletedAt),
-          gte(transactions.occurredOn, bounds.start),
-          lte(transactions.occurredOn, bounds.end),
-        ),
+  const rawUserBudgets = await db
+    .select({
+      id: budgets.id,
+      categoryId: budgets.categoryId,
+      periodType: budgets.periodType,
+      periodStart: budgets.periodStart,
+      limitCents: budgets.limitCents,
+      alertThresholdPct: budgets.alertThresholdPct,
+    })
+    .from(budgets)
+    .where(
+      and(
+        eq(budgets.userId, userId),
+        isNull(budgets.deletedAt),
+        lte(budgets.periodStart, bounds.end),
       ),
-  ]);
+    );
 
-  const spentByCategory = new Map<string, number>();
+  // Filter budgets whose effective period [bStart, bEnd] overlaps the requested month
+  const activeBudgets = rawUserBudgets
+    .map((b) => {
+      const periodType = b.periodType ?? 'monthly';
+      const period = b.periodStart ? budgetPeriodBounds(periodType, b.periodStart) : bounds;
+      return { ...b, periodType, periodStartBound: period.start, periodEndBound: period.end };
+    })
+    .filter((b) => b.periodStartBound <= bounds.end && b.periodEndBound >= bounds.start);
+
+  // Compute the union date window across the requested month and all active budgets
+  let queryStart = bounds.start;
+  let queryEnd = bounds.end;
+  for (const b of activeBudgets) {
+    if (b.periodStartBound < queryStart) queryStart = b.periodStartBound;
+    if (b.periodEndBound > queryEnd) queryEnd = b.periodEndBound;
+  }
+
+  const rawExpenses = await db
+    .select({
+      categoryId: transactions.categoryId,
+      amountCents: transactions.amountCents,
+      occurredOn: transactions.occurredOn,
+    })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.userId, userId),
+        eq(transactions.type, 'expense'),
+        isNull(transactions.deletedAt),
+        gte(transactions.occurredOn, queryStart),
+        lte(transactions.occurredOn, queryEnd),
+      ),
+    );
+
+  const expensesInWindow = rawExpenses.filter((tx) => {
+    if (!tx.occurredOn) return true;
+    return tx.occurredOn >= queryStart && tx.occurredOn <= queryEnd;
+  });
+
   let totalSpentCents = 0;
-  for (const tx of monthExpenses) {
-    totalSpentCents += tx.amountCents;
-    if (tx.categoryId) {
-      spentByCategory.set(tx.categoryId, (spentByCategory.get(tx.categoryId) ?? 0) + tx.amountCents);
+  for (const tx of expensesInWindow) {
+    if (!tx.occurredOn || (tx.occurredOn >= bounds.start && tx.occurredOn <= bounds.end)) {
+      totalSpentCents += tx.amountCents;
     }
   }
 
-  const statuses = userBudgets.map((b) => {
-    const spentCents = b.categoryId ? (spentByCategory.get(b.categoryId) ?? 0) : totalSpentCents;
+  const statuses = activeBudgets.map((b) => {
+    let spentCents = 0;
+    for (const tx of expensesInWindow) {
+      if (tx.occurredOn && (tx.occurredOn < b.periodStartBound || tx.occurredOn > b.periodEndBound)) {
+        continue;
+      }
+      if (b.categoryId && tx.categoryId !== b.categoryId) {
+        continue;
+      }
+      spentCents += tx.amountCents;
+    }
+
     const remainingCents = b.limitCents - spentCents;
     const percentageUsed =
       b.limitCents > 0 ? Number(((spentCents / b.limitCents) * 100).toFixed(1)) : 0;
@@ -532,6 +592,9 @@ export async function toolGetBudgetStatus(
       budget_id: b.id,
       category_id: b.categoryId,
       category_name: b.categoryId ? (catNames.get(b.categoryId) ?? 'Categoria') : 'Orçamento Global',
+      period_type: b.periodType,
+      period_start: b.periodStartBound,
+      period_end: b.periodEndBound,
       limit_cents: b.limitCents,
       spent_cents: spentCents,
       remaining_cents: remainingCents,

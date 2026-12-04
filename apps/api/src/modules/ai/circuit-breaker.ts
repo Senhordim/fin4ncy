@@ -3,6 +3,8 @@ export type AiModelTier = 'fast' | 'balanced' | 'reasoning' | 'embeddings';
 interface TierState {
   failures: number;
   openedAt: number | null;
+  halfOpenInFlight: boolean;
+  halfOpenStartedAt: number | null;
 }
 
 /**
@@ -13,34 +15,89 @@ export class AiCircuitBreaker {
   private readonly states = new Map<AiModelTier, TierState>();
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
+  private readonly halfOpenTimeoutMs: number;
 
-  constructor(options?: { failureThreshold?: number; cooldownMs?: number }) {
+  constructor(options?: {
+    failureThreshold?: number;
+    cooldownMs?: number;
+    halfOpenTimeoutMs?: number;
+  }) {
     this.failureThreshold = options?.failureThreshold ?? 5;
     this.cooldownMs = options?.cooldownMs ?? 30_000;
+    this.halfOpenTimeoutMs = options?.halfOpenTimeoutMs ?? 30_000;
   }
 
   canExecute(tier: AiModelTier, nowMs: number = Date.now()): boolean {
     const state = this.states.get(tier);
-    if (!state || state.openedAt === null) {
+    if (!state) {
+      return true;
+    }
+
+    if (state.halfOpenInFlight) {
+      if (
+        state.halfOpenStartedAt !== null &&
+        nowMs - state.halfOpenStartedAt >= this.halfOpenTimeoutMs
+      ) {
+        // Previous probe timed out / was abandoned -> allow a fresh probe
+        state.halfOpenStartedAt = nowMs;
+        return true;
+      }
+      return false;
+    }
+
+    if (state.openedAt === null) {
       return true;
     }
 
     if (nowMs - state.openedAt >= this.cooldownMs) {
-      // Half-open: allow one probe request
-      state.openedAt = null;
-      state.failures = Math.max(0, this.failureThreshold - 1);
+      // Half-open: allow strictly ONE concurrent probe request until it resolves or times out
+      state.halfOpenInFlight = true;
+      state.halfOpenStartedAt = nowMs;
       return true;
     }
 
     return false;
   }
 
+  /**
+   * Releases an in-flight half-open probe when the caller aborts (e.g., client disconnect)
+   * without counting it as a provider failure or falsely closing the circuit.
+   */
+  releaseHalfOpenProbe(tier: AiModelTier): void {
+    const state = this.states.get(tier);
+    if (state?.halfOpenInFlight) {
+      state.halfOpenInFlight = false;
+      state.halfOpenStartedAt = null;
+    }
+  }
+
   recordSuccess(tier: AiModelTier): void {
-    this.states.set(tier, { failures: 0, openedAt: null });
+    this.states.set(tier, {
+      failures: 0,
+      openedAt: null,
+      halfOpenInFlight: false,
+      halfOpenStartedAt: null,
+    });
   }
 
   recordFailure(tier: AiModelTier, nowMs: number = Date.now()): void {
-    const current = this.states.get(tier) ?? { failures: 0, openedAt: null };
+    const current = this.states.get(tier) ?? {
+      failures: 0,
+      openedAt: null,
+      halfOpenInFlight: false,
+      halfOpenStartedAt: null,
+    };
+
+    if (current.halfOpenInFlight) {
+      // Half-open probe failed -> re-open circuit immediately
+      current.halfOpenInFlight = false;
+      current.halfOpenStartedAt = null;
+      current.failures = this.failureThreshold;
+      current.openedAt = nowMs;
+      this.states.set(tier, current);
+      return;
+    }
+
     current.failures += 1;
     if (current.failures >= this.failureThreshold) {
       current.openedAt = nowMs;
@@ -49,7 +106,23 @@ export class AiCircuitBreaker {
   }
 
   isOpen(tier: AiModelTier, nowMs: number = Date.now()): boolean {
-    return !this.canExecute(tier, nowMs);
+    const state = this.states.get(tier);
+    if (!state) {
+      return false;
+    }
+    if (state.halfOpenInFlight) {
+      if (
+        state.halfOpenStartedAt !== null &&
+        nowMs - state.halfOpenStartedAt >= this.halfOpenTimeoutMs
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (state.openedAt === null) {
+      return false;
+    }
+    return nowMs - state.openedAt < this.cooldownMs;
   }
 
   reset(): void {

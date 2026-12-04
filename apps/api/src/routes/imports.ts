@@ -1,4 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
+import { bodyLimit } from 'hono/body-limit';
 import {
   accounts,
   and,
@@ -7,9 +8,13 @@ import {
   isNull,
   sql,
   transactions,
+  users,
   withUserContext,
 } from '@fin4ncy/db';
 import {
+  createProblemDetails,
+  DEFAULT_TIMEZONE,
+  formatDateInTimezone,
   generateUuidV7,
   normalizeDescription,
   type TransactionDraft,
@@ -20,9 +25,11 @@ import {
   uploadReceiptObject,
 } from '../infra/storage/tigris.js';
 import { ApiError, conflict, notFound, unprocessable } from '../lib/errors.js';
+import { assertOwnedAccount, assertOwnedCategory } from '../lib/ownership.js';
 import { getSignedDelta } from '../lib/transfers.js';
 import { requireAuth } from '../middleware/auth.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
+import { rateLimit } from '../middleware/rate-limit.js';
 import { extractReceiptDraft } from '../modules/ai/index.js';
 import { enqueueReceiptOcrJob } from '../worker/queues.js';
 import { createRouter } from '../types.js';
@@ -85,6 +92,25 @@ function serializeImportJob(job: typeof importJobs.$inferSelect) {
   };
 }
 
+const aiUploadRateLimit = rateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'ai' });
+const receiptBodyLimit = bodyLimit({
+  maxSize: 11 * 1024 * 1024, // 10 MB file + multipart overhead
+  onError: (c) =>
+    c.json(
+      createProblemDetails({
+        type: 'https://api.fin4ncy.app/errors/payload-too-large',
+        title: 'Payload Too Large',
+        status: 413,
+        detail: 'Receipt upload exceeds the maximum allowed size of 10 MB.',
+        instance: c.req.path,
+        code: 'RECEIPT_TOO_LARGE',
+        trace_id: c.get('traceId'),
+      }),
+      413,
+      { 'Content-Type': 'application/problem+json' },
+    ),
+});
+
 // POST /imports/receipts
 const uploadReceiptRoute = createRoute({
   method: 'post',
@@ -92,6 +118,7 @@ const uploadReceiptRoute = createRoute({
   tags: ['Imports', 'AI'],
   summary: 'Upload receipt image for async OCR extraction (202 Accepted)',
   security: [{ bearerAuth: [] }],
+  middleware: [aiUploadRateLimit, receiptBodyLimit] as const,
   request: {
     body: {
       required: true,
@@ -166,7 +193,8 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
   const env = getEnv();
   const shouldProcessInline = env.AI_MOCK_MODE || !env.REDIS_URL;
 
-  const job = await withUserContext(db, userId, async (tx) => {
+  // Short transaction 1: insert pending import_job
+  let job = await withUserContext(db, userId, async (tx) => {
     const [inserted] = await tx
       .insert(importJobs)
       .values({
@@ -182,15 +210,43 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
       .returning();
 
     if (!inserted) throw new Error('Failed to create import job');
+    return inserted;
+  });
 
-    if (shouldProcessInline) {
-      const drafts = await extractReceiptDraft(tx, {
+  if (shouldProcessInline) {
+    // Item 22 + A.1 + Item 20: Run external OCR extraction OUTSIDE db.transaction; mark failed on error
+    let drafts: TransactionDraft[];
+    try {
+      drafts = await extractReceiptDraft(db, {
         userId,
         bytes,
         mimeType: file.type || 'image/jpeg',
         qrCodeText,
+        runDb: (fn) => withUserContext(db, userId, fn),
       });
+    } catch (err) {
+      const errorMessage =
+        err instanceof Error ? err.message.slice(0, 500) : 'Receipt OCR extraction failed';
+      await withUserContext(db, userId, async (tx) => {
+        await tx
+          .update(importJobs)
+          .set({
+            status: 'failed',
+            errorMessage,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(importJobs.id, importJobId), eq(importJobs.userId, userId)));
+      });
+      throw new ApiError({
+        status: 502,
+        code: 'RECEIPT_OCR_FAILED',
+        title: 'Receipt OCR Failed',
+        detail: errorMessage,
+      });
+    }
 
+    // Short transaction 2: persist extracted drafts
+    job = await withUserContext(db, userId, async (tx) => {
       const [updated] = await tx
         .update(importJobs)
         .set({
@@ -201,13 +257,9 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
         .where(eq(importJobs.id, importJobId))
         .returning();
 
-      return updated ?? inserted;
-    }
-
-    return inserted;
-  });
-
-  if (!shouldProcessInline) {
+      return updated ?? job;
+    });
+  } else {
     await enqueueReceiptOcrJob({
       userId,
       importJobId: job.id,
@@ -309,11 +361,18 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       .select()
       .from(importJobs)
       .where(and(eq(importJobs.id, id), eq(importJobs.userId, userId)))
+      .for('update')
       .limit(1);
 
     if (!job) return null;
     if (job.status === 'confirmed') {
       throw conflict('Import job has already been confirmed.', 'IMPORT_ALREADY_CONFIRMED');
+    }
+    if (job.status !== 'ready_for_review') {
+      throw conflict(
+        `Import job is not ready for review (current status: ${job.status}).`,
+        'IMPORT_NOT_READY',
+      );
     }
 
     const draftsToCommit = body.drafts ?? job.extractedDrafts ?? [];
@@ -323,8 +382,24 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       ]);
     }
 
+    const [userRow] = await tx
+      .select({ timezone: users.timezone })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    const userTimezone = userRow?.timezone || DEFAULT_TIMEZONE;
+
     let fallbackAccountId: string | null = body.account_id ?? null;
-    if (!fallbackAccountId) {
+    if (fallbackAccountId) {
+      const acc = await assertOwnedAccount(tx, userId, fallbackAccountId);
+      if (acc.isArchived) {
+        throw unprocessable(
+          'Cannot import transactions into an archived account.',
+          [{ field: 'account_id', message: 'Account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+    } else {
       const [firstAcc] = await tx
         .select({ id: accounts.id })
         .from(accounts)
@@ -347,6 +422,24 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
           { field: 'account_id', message: 'No active account found' },
         ]);
       }
+      const targetAccount = await assertOwnedAccount(tx, userId, accountId);
+      if (targetAccount.isArchived) {
+        throw unprocessable(
+          'Cannot import transactions into an archived account.',
+          [{ field: 'account_id', message: 'Account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+
+      const accountCurrency = targetAccount.currency.trim();
+      if (draft.currency && draft.currency.trim() !== accountCurrency) {
+        throw unprocessable(
+          `Draft currency (${draft.currency}) must match account currency (${accountCurrency}).`,
+          [{ field: 'drafts', message: `Expected currency "${accountCurrency}"` }],
+          'CURRENCY_MISMATCH',
+        );
+      }
+
       if (!Number.isSafeInteger(draft.amount_cents) || draft.amount_cents <= 0) {
         throw unprocessable('Each draft must have a positive integer amount_cents.', [
           { field: 'drafts', message: 'amount_cents must be > 0' },
@@ -354,8 +447,12 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       }
 
       const occurredAt = new Date(draft.occurred_at);
-      const occurredOn = occurredAt.toISOString().slice(0, 10);
+      const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
       const txType = draft.type === 'transfer' ? 'expense' : draft.type;
+
+      if (draft.category_id) {
+        await assertOwnedCategory(tx, userId, draft.category_id, txType);
+      }
 
       const [inserted] = await tx
         .insert(transactions)
@@ -366,7 +463,7 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
           categoryId: draft.category_id ?? null,
           type: txType,
           amountCents: draft.amount_cents,
-          currency: draft.currency || 'BRL',
+          currency: accountCurrency,
           occurredAt,
           occurredOn,
           description: draft.description,
@@ -392,7 +489,7 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
             cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
             updatedAt: new Date(),
           })
-          .where(eq(accounts.id, accountId));
+          .where(and(eq(accounts.id, accountId), eq(accounts.userId, userId)));
       }
     }
 

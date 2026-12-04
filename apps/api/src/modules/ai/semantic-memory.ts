@@ -1,5 +1,6 @@
 import { normalizeDescription, type CategoryKind } from '@fin4ncy/shared';
 import { sql, type DbExecutor } from '@fin4ncy/db';
+import { aiCircuitBreaker } from './circuit-breaker.js';
 import { redactPii } from './pii.js';
 
 export const EMBEDDING_DIMENSIONS = 1536;
@@ -12,8 +13,8 @@ export const SEMANTIC_CONSENSUS_RATIO = 0.8;
 export interface EmbeddingTextInput {
   description: string;
   merchantName?: string | null;
-  amountCents: number;
-  type: CategoryKind;
+  amountCents?: number;
+  type?: CategoryKind;
 }
 
 export interface SemanticNeighbor {
@@ -45,8 +46,7 @@ export function getAmountBucket(amountCents: number): string {
 export function buildEmbeddingText(input: EmbeddingTextInput): string {
   const merchant = input.merchantName ? normalizeDescription(redactPii(input.merchantName)) : '';
   const desc = normalizeDescription(redactPii(input.description));
-  const bucket = getAmountBucket(input.amountCents);
-  return `${input.type} | merchant:${merchant} | desc:${desc} | bucket:${bucket}`;
+  return `merchant:${merchant} | desc:${desc}`;
 }
 
 /**
@@ -101,16 +101,17 @@ export function generateDeterministicEmbedding(
 }
 
 function isMockMode(): boolean {
-  return (
-    process.env.AI_MOCK_MODE === 'true' ||
-    !process.env.OPENAI_API_KEY ||
-    process.env.NODE_ENV === 'test'
-  );
+  const mockFlag = process.env.AI_MOCK_MODE?.trim().toLowerCase();
+  if (mockFlag === 'true') return true;
+  if (mockFlag === 'false') return false;
+  return process.env.NODE_ENV === 'test';
 }
 
 /**
  * Generates an embedding vector (1536 dims) using an OpenAI-compatible endpoint,
- * or deterministic local embedding when AI_MOCK_MODE=true or no API key is configured.
+ * or deterministic local embedding ONLY when explicit AI_MOCK_MODE=true (or test default).
+ * Outside mock mode, throws on missing API key, open circuit breaker, or provider failure
+ * so BullMQ retries instead of mixing incompatible vector spaces.
  */
 export async function generateEmbedding(text: string): Promise<{
   embedding: number[];
@@ -126,8 +127,16 @@ export async function generateEmbedding(text: string): Promise<{
     };
   }
 
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('OPENAI_API_KEY is required to generate embeddings outside AI_MOCK_MODE.');
+  }
+
+  if (!aiCircuitBreaker.canExecute('embeddings')) {
+    throw new Error('Embeddings circuit breaker is open.');
+  }
+
   const baseUrl = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const apiKey = process.env.OPENAI_API_KEY;
 
   try {
     const response = await fetch(`${baseUrl}/embeddings`, {
@@ -145,10 +154,8 @@ export async function generateEmbedding(text: string): Promise<{
     });
 
     if (!response.ok) {
-      return {
-        embedding: generateDeterministicEmbedding(safeText, EMBEDDING_DIMENSIONS),
-        model: 'mock-fallback-1536',
-      };
+      aiCircuitBreaker.recordFailure('embeddings');
+      throw new Error(`Embedding provider failed with HTTP ${response.status}.`);
     }
 
     const payload = (await response.json()) as {
@@ -157,18 +164,21 @@ export async function generateEmbedding(text: string): Promise<{
     const vector = payload.data?.[0]?.embedding;
 
     if (!Array.isArray(vector) || vector.length !== EMBEDDING_DIMENSIONS) {
-      return {
-        embedding: generateDeterministicEmbedding(safeText, EMBEDDING_DIMENSIONS),
-        model: 'mock-fallback-1536',
-      };
+      aiCircuitBreaker.recordFailure('embeddings');
+      throw new Error('Embedding provider returned an invalid vector payload.');
     }
 
+    aiCircuitBreaker.recordSuccess('embeddings');
     return { embedding: vector, model };
-  } catch {
-    return {
-      embedding: generateDeterministicEmbedding(safeText, EMBEDDING_DIMENSIONS),
-      model: 'mock-fallback-1536',
-    };
+  } catch (err) {
+    if (
+      !(err instanceof Error) ||
+      (!err.message.startsWith('Embedding provider failed with HTTP') &&
+        !err.message.startsWith('Embedding provider returned an invalid vector'))
+    ) {
+      aiCircuitBreaker.recordFailure('embeddings');
+    }
+    throw err;
   }
 }
 
@@ -247,14 +257,28 @@ interface RawNeighborRow {
  */
 export async function searchSemanticMemory(
   db: DbExecutor,
-  input: EmbeddingTextInput & { userId: string },
+  input: EmbeddingTextInput & {
+    userId: string;
+    type: CategoryKind;
+    runDb?: <T>(fn: (tx: DbExecutor) => Promise<T>) => Promise<T>;
+  },
 ): Promise<SemanticSearchResult> {
   const embeddingText = buildEmbeddingText(input);
-  const { embedding } = await generateEmbedding(embeddingText);
-  const vectorLiteral = formatPgVector(embedding);
 
+  // External network call MUST execute outside any DB transaction / runDb
+  let embedding: number[];
+  let model: string;
   try {
-    const rows = (await db.execute(sql`
+    const generated = await generateEmbedding(embeddingText);
+    embedding = generated.embedding;
+    model = generated.model;
+  } catch {
+    return { hit: null, fewShotExamples: [] };
+  }
+
+  const vectorLiteral = formatPgVector(embedding);
+  const queryDb = (tx: DbExecutor) =>
+    tx.execute(sql`
       SELECT
         id,
         corrected_category_id,
@@ -264,10 +288,14 @@ export async function searchSemanticMemory(
       FROM ai_feedback_events
       WHERE user_id = ${input.userId}::uuid
         AND transaction_type = ${input.type}
+        AND embedding_model = ${model}
         AND embedding IS NOT NULL
       ORDER BY embedding <=> ${vectorLiteral}::vector ASC
       LIMIT 5
-    `)) as unknown as RawNeighborRow[];
+    `);
+
+  try {
+    const rows = (await (input.runDb ? input.runDb(queryDb) : queryDb(db))) as unknown as RawNeighborRow[];
 
     const list = Array.isArray(rows) ? rows : [];
     const neighbors: SemanticNeighbor[] = list.map((row) => {

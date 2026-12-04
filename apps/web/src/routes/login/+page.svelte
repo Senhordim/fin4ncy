@@ -1,8 +1,10 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { env } from '$env/dynamic/public';
   import { Sparkles } from 'lucide-svelte';
   import { ApiError } from '$lib/api/client';
   import { app } from '$lib/stores/app.svelte';
+  import { isDemoModeEnabled } from '$lib/utils';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
@@ -12,6 +14,11 @@
   let password = $state('');
   let errorMsg = $state('');
   let submitting = $state(false);
+
+  const showDemoButton = isDemoModeEnabled({
+    publicEnableDemo: env.PUBLIC_ENABLE_DEMO,
+    isDev: import.meta.env.DEV
+  });
 
   async function handleLogin(e: SubmitEvent) {
     e.preventDefault();
@@ -87,19 +94,21 @@
         </Button>
       </form>
 
-      <div class="relative py-1">
-        <div class="absolute inset-0 flex items-center">
-          <span class="w-full border-t border-border"></span>
+      {#if showDemoButton}
+        <div class="relative py-1">
+          <div class="absolute inset-0 flex items-center">
+            <span class="w-full border-t border-border"></span>
+          </div>
+          <div class="relative flex justify-center text-xs uppercase">
+            <span class="bg-card px-2 text-muted-foreground">ou</span>
+          </div>
         </div>
-        <div class="relative flex justify-center text-xs uppercase">
-          <span class="bg-card px-2 text-muted-foreground">ou</span>
-        </div>
-      </div>
 
-      <Button variant="secondary" size="lg" class="w-full" onclick={handleDemo}>
-        <Sparkles class="h-4 w-4 text-primary" />
-        Explorar modo Demo
-      </Button>
+        <Button variant="secondary" size="lg" class="w-full" onclick={handleDemo}>
+          <Sparkles class="h-4 w-4 text-primary" />
+          Explorar modo Demo
+        </Button>
+      {/if}
     </Card>
 
     <p class="text-center text-sm text-muted-foreground">

@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import {
+    AlertTriangle,
     Bot,
     Eye,
     EyeOff,
@@ -18,6 +19,7 @@
     Sparkles,
     Sun,
     Tags,
+    Trash2,
     WifiOff
   } from 'lucide-svelte';
   import { app } from '$lib/stores/app.svelte';
@@ -37,7 +39,9 @@
     { href: '/categories', label: 'Categorias', icon: Tags }
   ] as const;
 
-  const showSyncStatus = $derived(!outbox.isOnline || outbox.pendingCount > 0);
+  const showSyncStatus = $derived(
+    !outbox.isOnline || outbox.pendingCount > 0 || outbox.failedCount > 0
+  );
 
   const pathname = $derived(page.url.pathname);
 
@@ -174,6 +178,33 @@
               <p class="mt-1 text-[11px] opacity-85">
                 {outbox.pendingCount} lançamento(s) aguardando envio.
               </p>
+              {#if outbox.failedCount > 0}
+                <div class="mt-2 rounded-lg border border-destructive/30 bg-destructive/10 p-2 text-[11px] text-destructive">
+                  <div class="flex items-center gap-1 font-semibold">
+                    <AlertTriangle class="h-3 w-3 shrink-0" />
+                    <span>{outbox.failedCount} com falha</span>
+                  </div>
+                  <div class="mt-1.5 flex gap-1.5">
+                    <button
+                      type="button"
+                      onclick={() => void outbox.retryFailed()}
+                      disabled={outbox.syncing || !outbox.isOnline}
+                      class="flex-1 rounded-md bg-background/90 px-2 py-1 text-[10px] font-semibold text-foreground hover:bg-background disabled:opacity-50 cursor-pointer"
+                    >
+                      Reenviar
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => void outbox.discardFailed()}
+                      disabled={outbox.syncing}
+                      class="inline-flex items-center justify-center gap-1 rounded-md bg-destructive/15 px-2 py-1 text-[10px] font-semibold text-destructive hover:bg-destructive/25 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 class="h-2.5 w-2.5" />
+                      Descartar
+                    </button>
+                  </div>
+                </div>
+              {/if}
               <button
                 type="button"
                 onclick={() => app.syncOutboxNow()}
@@ -323,17 +354,39 @@
           {/if}
         </div>
 
-        {#if outbox.pendingCount > 0}
-          <button
-            type="button"
-            onclick={() => app.syncOutboxNow()}
-            disabled={outbox.syncing || !outbox.isOnline}
-            class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-background/85 px-2.5 py-1 text-[11px] font-semibold text-foreground shadow-2xs disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw class={cn('h-3 w-3', outbox.syncing && 'animate-spin')} />
-            {outbox.syncing ? 'Sincronizando...' : 'Sincronizar'}
-          </button>
-        {/if}
+        <div class="flex items-center gap-1.5 shrink-0">
+          {#if outbox.failedCount > 0}
+            <Badge variant="expense" class="text-[10px] px-1.5 py-0">
+              {outbox.failedCount} falha(s)
+            </Badge>
+            <button
+              type="button"
+              onclick={() => void outbox.retryFailed()}
+              disabled={outbox.syncing || !outbox.isOnline}
+              class="inline-flex shrink-0 items-center rounded-lg bg-background/85 px-2 py-1 text-[11px] font-semibold text-foreground shadow-2xs disabled:opacity-50 cursor-pointer"
+            >
+              Reenviar
+            </button>
+            <button
+              type="button"
+              onclick={() => void outbox.discardFailed()}
+              disabled={outbox.syncing}
+              class="inline-flex shrink-0 items-center rounded-lg bg-destructive/15 px-2 py-1 text-[11px] font-semibold text-destructive disabled:opacity-50 cursor-pointer"
+            >
+              Descartar
+            </button>
+          {:else if outbox.pendingCount > 0}
+            <button
+              type="button"
+              onclick={() => app.syncOutboxNow()}
+              disabled={outbox.syncing || !outbox.isOnline}
+              class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-background/85 px-2.5 py-1 text-[11px] font-semibold text-foreground shadow-2xs disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw class={cn('h-3 w-3', outbox.syncing && 'animate-spin')} />
+              {outbox.syncing ? 'Sincronizando...' : 'Sincronizar'}
+            </button>
+          {/if}
+        </div>
       </div>
     {/if}
 

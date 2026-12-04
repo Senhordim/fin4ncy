@@ -1,0 +1,33 @@
+# Dependencies & caches
+node_modules
+**/node_modules
+.pnpm-store
+
+# Git & VCS
+.git
+.gitignore
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Documentation & reviews
+docs
+README.md
+
+# Build outputs & generated files
+dist
+**/dist
+build
+**/build
+.svelte-kit
+**/.svelte-kit
+coverage
+*.tsbuildinfo
+
+# OS & editor artifacts
+.DS_Store
+*.log
+.vscode
+.idea

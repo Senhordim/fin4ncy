@@ -20,6 +20,7 @@ import {
 import { hashPassword, verifyPassword } from '../lib/password.js';
 import {
   REFRESH_COOKIE_NAME,
+  requireAllowedOrigin,
   requireAuth,
   requireCsrfHeader,
 } from '../middleware/auth.js';
@@ -85,6 +86,10 @@ function clearRefreshCookie(c: Parameters<typeof deleteCookie>[0]) {
 }
 
 const authRateLimit = rateLimit({ windowMs: 60_000, max: 15, keyPrefix: 'auth' });
+
+// Pre-computed scrypt hash used for constant-time dummy password verification when user is not found
+const DUMMY_PASSWORD_HASH =
+  'scrypt$0123456789abcdef0123456789abcdef$' + '0'.repeat(128);
 
 // POST /auth/register
 const registerRoute = createRoute({
@@ -229,6 +234,8 @@ authRoutes.openapi(loginRoute, async (c) => {
     .limit(1);
 
   if (!user || !user.passwordHash) {
+    // Anti timing-attack: execute scrypt verification even when user does not exist
+    await verifyPassword(body.password, DUMMY_PASSWORD_HASH);
     throw unauthorized('Invalid email or password.', 'INVALID_CREDENTIALS');
   }
 
@@ -273,7 +280,7 @@ const refreshRoute = createRoute({
   path: '/refresh',
   tags: ['Auth'],
   summary: 'Rotate HttpOnly refresh token cookie and issue a new Access JWT',
-  middleware: [requireCsrfHeader, authRateLimit] as const,
+  middleware: [requireCsrfHeader, requireAllowedOrigin, authRateLimit] as const,
   responses: {
     200: {
       description: 'Token rotated',
@@ -303,30 +310,9 @@ authRoutes.openapi(refreshRoute, async (c) => {
     throw unauthorized('Invalid refresh token.', 'REFRESH_TOKEN_INVALID');
   }
 
-  // Reuse detection: if token was already revoked, revoke entire family
-  if (stored.revokedAt !== null) {
-    await db
-      .update(refreshTokens)
-      .set({ revokedAt: new Date() })
-      .where(and(eq(refreshTokens.familyId, stored.familyId), isNull(refreshTokens.revokedAt)));
-    clearRefreshCookie(c);
-    throw unauthorized('Refresh token reuse detected; session family revoked.', 'TOKEN_REUSE_DETECTED');
-  }
-
   if (stored.expiresAt <= new Date()) {
     clearRefreshCookie(c);
     throw unauthorized('Refresh token expired.', 'REFRESH_TOKEN_EXPIRED');
-  }
-
-  const [user] = await db
-    .select()
-    .from(users)
-    .where(and(eq(users.id, stored.userId), isNull(users.deletedAt)))
-    .limit(1);
-
-  if (!user) {
-    clearRefreshCookie(c);
-    throw unauthorized('User not found.', 'USER_NOT_FOUND');
   }
 
   const nextRawRefresh = generateOpaqueRefreshToken();
@@ -334,31 +320,74 @@ authRoutes.openapi(refreshRoute, async (c) => {
   const nextId = generateUuidV7();
   const refreshTtlMs = getEnv().REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000;
 
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT set_config('app.current_user_id', ${user.id}, true)`);
+  const rotatedUser = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.current_user_id', ${stored.userId}, true)`);
+
+    // Atomic single-use claim: only one concurrent request can revoke an unrevoked token
+    const claimed = await tx
+      .update(refreshTokens)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(refreshTokens.id, stored.id), isNull(refreshTokens.revokedAt)))
+      .returning();
+
+    if (claimed.length === 0) {
+      // Reuse detected (already rotated or concurrent race lost): revoke entire session family
+      await tx
+        .update(refreshTokens)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(refreshTokens.familyId, stored.familyId), isNull(refreshTokens.revokedAt)));
+      return { reuseDetected: true as const };
+    }
+
+    const [user] = await tx
+      .select()
+      .from(users)
+      .where(and(eq(users.id, stored.userId), isNull(users.deletedAt)))
+      .limit(1);
+
+    if (!user) {
+      return { reuseDetected: false as const, user: null };
+    }
+
     await tx.insert(refreshTokens).values({
       id: nextId,
       userId: user.id,
       tokenHash: nextRefreshHash,
       familyId: stored.familyId,
       userAgent: c.req.header('user-agent')?.slice(0, 255) ?? null,
-      ipAddress: c.req.header('fly-client-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0] ?? null,
+      ipAddress: c.req.header('fly-client-ip') ?? null,
       expiresAt: new Date(Date.now() + refreshTtlMs),
     });
+
     await tx
       .update(refreshTokens)
-      .set({ revokedAt: new Date(), replacedByTokenId: nextId })
+      .set({ replacedByTokenId: nextId })
       .where(eq(refreshTokens.id, stored.id));
+
+    return { reuseDetected: false as const, user };
   });
 
-  const { token, expiresIn } = await signAccessToken({ sub: user.id, email: user.email });
+  if (rotatedUser.reuseDetected) {
+    clearRefreshCookie(c);
+    throw unauthorized('Refresh token reuse detected; session family revoked.', 'TOKEN_REUSE_DETECTED');
+  }
+
+  if (!rotatedUser.user) {
+    clearRefreshCookie(c);
+    throw unauthorized('User not found.', 'USER_NOT_FOUND');
+  }
+
+  const { token, expiresIn } = await signAccessToken({
+    sub: rotatedUser.user.id,
+    email: rotatedUser.user.email,
+  });
   setRefreshCookie(c, nextRawRefresh);
 
   return c.json(
     {
       access_token: token,
       expires_in: expiresIn,
-      user: serializeUser(user),
+      user: serializeUser(rotatedUser.user),
     },
     200,
   );
@@ -369,8 +398,8 @@ const logoutRoute = createRoute({
   method: 'post',
   path: '/logout',
   tags: ['Auth'],
-  summary: 'Revoke current refresh token session and clear cookie',
-  middleware: [requireCsrfHeader] as const,
+  summary: 'Revoke current refresh token session family and clear cookie',
+  middleware: [requireCsrfHeader, requireAllowedOrigin] as const,
   responses: {
     204: { description: 'Logged out' },
   },
@@ -381,10 +410,18 @@ authRoutes.openapi(logoutRoute, async (c) => {
   if (rawToken) {
     const db = c.get('db');
     const tokenHash = hashRefreshToken(rawToken);
-    await db
-      .update(refreshTokens)
-      .set({ revokedAt: new Date() })
-      .where(and(eq(refreshTokens.tokenHash, tokenHash), isNull(refreshTokens.revokedAt)));
+    const [stored] = await db
+      .select({ familyId: refreshTokens.familyId })
+      .from(refreshTokens)
+      .where(eq(refreshTokens.tokenHash, tokenHash))
+      .limit(1);
+
+    if (stored) {
+      await db
+        .update(refreshTokens)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(refreshTokens.familyId, stored.familyId), isNull(refreshTokens.revokedAt)));
+    }
   }
   clearRefreshCookie(c);
   return c.body(null, 204);

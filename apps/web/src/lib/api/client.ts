@@ -11,6 +11,7 @@ import type {
   BudgetWithProgress,
   CategorizationRule,
   Category,
+  CategoryBreakdownItem,
   ConfirmImportResponse,
   CreateTransactionInput,
   CursorPage,
@@ -35,6 +36,11 @@ export class ApiError extends Error {
 
 let accessToken: string | null = null;
 let refreshPromise: Promise<string | null> | null = null;
+let onAuthLostCallback: (() => void) | null = null;
+
+export function setOnAuthLost(cb: (() => void) | null): void {
+  onAuthLostCallback = cb;
+}
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
@@ -92,13 +98,18 @@ async function tryRefreshAccessToken(): Promise<string | null> {
       });
       if (!res.ok) {
         accessToken = null;
+        onAuthLostCallback?.();
         return null;
       }
       const data = (await res.json()) as { access_token?: string };
       accessToken = data.access_token ?? null;
+      if (!accessToken) {
+        onAuthLostCallback?.();
+      }
       return accessToken;
     } catch {
       accessToken = null;
+      onAuthLostCallback?.();
       return null;
     } finally {
       refreshPromise = null;
@@ -323,9 +334,70 @@ export const apiClient = {
   },
 
   // Analytics
-  async getSummary(month?: string): Promise<AnalyticsSummary> {
-    const qs = month ? `?month=${encodeURIComponent(month)}` : '';
-    return request<AnalyticsSummary>(`/analytics/summary${qs}`);
+  async getSummary(dateFrom: string, dateTo: string): Promise<AnalyticsSummary> {
+    const search = new URLSearchParams({ date_from: dateFrom, date_to: dateTo });
+    const raw = await request<
+      | {
+          data?: {
+            currency?: string;
+            total_balance_cents?: number;
+            total_income_cents?: number;
+            total_expense_cents?: number;
+            income_cents?: number;
+            expense_cents?: number;
+            net_cents?: number;
+            pending_review_count?: number;
+            needs_review_count?: number;
+          };
+        }
+      | AnalyticsSummary
+    >(`/analytics/summary?${search.toString()}`);
+
+    const payload =
+      raw && typeof raw === 'object' && 'data' in raw && raw.data ? raw.data : (raw as Record<string, unknown>);
+    const p = payload as Record<string, number | string | undefined>;
+    const incomeCents = Number(p.total_income_cents ?? p.income_cents ?? 0);
+    const expenseCents = Number(p.total_expense_cents ?? p.expense_cents ?? 0);
+    return {
+      currency: String(p.currency ?? 'BRL'),
+      total_balance_cents: Number(p.total_balance_cents ?? 0),
+      income_cents: incomeCents,
+      expense_cents: expenseCents,
+      net_cents: Number(p.net_cents ?? incomeCents - expenseCents),
+      needs_review_count: Number(p.pending_review_count ?? p.needs_review_count ?? 0)
+    };
+  },
+
+  async getByCategory(
+    dateFrom: string,
+    dateTo: string,
+    type: 'expense' | 'income' = 'expense'
+  ): Promise<CategoryBreakdownItem[]> {
+    const search = new URLSearchParams({ date_from: dateFrom, date_to: dateTo, type });
+    const raw = await request<
+      | {
+          data?: Array<{
+            category_id: string | null;
+            category_name: string;
+            color?: string;
+            icon?: string;
+            total_cents: number;
+            percentage: number;
+            transaction_count: number;
+          }>;
+        }
+      | CategoryBreakdownItem[]
+    >(`/analytics/by-category?${search.toString()}`);
+    const rows = Array.isArray(raw) ? raw : (raw.data ?? []);
+    return rows.map((row) => ({
+      category_id: row.category_id ?? null,
+      category_name: row.category_name,
+      color: row.color ?? '#64748B',
+      icon: row.icon ?? 'tag',
+      total_cents: Number(row.total_cents ?? 0),
+      percentage: Math.round(Number(row.percentage ?? 0)),
+      transaction_count: Number(row.transaction_count ?? 0)
+    }));
   },
 
   // Phase 2 — Multimodal Parsing & Quick Create

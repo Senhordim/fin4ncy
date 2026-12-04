@@ -156,9 +156,24 @@ Os workers BullMQ consomem as **5 filas canônicas** de [02-rest-api.md](./02-re
 
 **Detalhes Técnicos Críticos de Banco no Fly.io:**
 1. **Extensões:** habilitar `CREATE EXTENSION IF NOT EXISTS vector;` e `CREATE EXTENSION IF NOT EXISTS pg_trgm;` na primeira migration Drizzle. Verificar versão `pgvector >= 0.8.0` para uso de `SET LOCAL hnsw.iterative_scan = strict_order;` nas buscas filtradas por `user_id` ([01-domain-and-data.md](./01-domain-and-data.md)).
-2. **Connection Pooling (PgBouncer) + PostgreSQL RLS:**
+2. **Connection Pooling (PgBouncer), `FORCE ROW LEVEL SECURITY` e Separação de Roles (`DATABASE_MIGRATION_URL` vs. `DATABASE_URL`):**
    - Em modo **Transaction Pooling** (padrão do PgBouncer no MPG), **nunca** usar `SET app.current_user_id = ...` a nível de sessão (vazaria contexto entre requisições de usuários diferentes na mesma conexão do pool).
-   - **Regra obrigatória no Drizzle:** toda operação com RLS deve executar dentro de uma transação SQL usando **`SET LOCAL app.current_user_id = '<uuid>'`** (escopo restrito à transação atual).
+   - **Regra obrigatória no Drizzle:** toda operação com RLS deve executar dentro de uma transação SQL usando **`SET LOCAL app.current_user_id = '<uuid>'`** (ou `set_config('app.current_user_id', $1, true)`), com escopo restrito à transação atual.
+   - **Separação de Roles (Owner/Migrator vs. App Runtime):** todas as tabelas multi-tenant aplicam `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` (migration `0002_rls_force_and_app_role.sql`). A API/Worker em runtime deve conectar com **`DATABASE_URL`** apontando para o role dedicado **`fin4ncy_app`** (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`), garantindo que nenhuma query escape do RLS. As migrations Drizzle (`release_command` / `pnpm db:migrate`) usam **`DATABASE_MIGRATION_URL`** (role owner/migrator com permissão de DDL).
+   - **Provisionamento manual em PostgreSQL gerenciado (quando o migrator não tem `CREATEROLE`):** no Fly Managed Postgres ou provedores onde o usuário de migration não pode executar `CREATE ROLE`, crie o role `fin4ncy_app` previamente conectado como superuser/admin (via `flyctl proxy 5433:5432 -a fin4ncy-db`) antes do primeiro deploy:
+     ```sql
+     CREATE ROLE fin4ncy_app
+       LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS
+       PASSWORD '<senha-forte-gerada>';
+
+     GRANT USAGE ON SCHEMA public TO fin4ncy_app;
+     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO fin4ncy_app;
+     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO fin4ncy_app;
+     ALTER DEFAULT PRIVILEGES IN SCHEMA public
+       GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO fin4ncy_app;
+     ALTER DEFAULT PRIVILEGES IN SCHEMA public
+       GRANT USAGE, SELECT ON SEQUENCES TO fin4ncy_app;
+     ```
 3. **SSL na Rede Interna (`6PN`):**
    - No **Unmanaged Fly Postgres**, `fly pg attach` gera `DATABASE_URL` com `sslmode=disable` (o tráfego já é criptografado via WireGuard na rede `6PN`). Nesses ambientes, configurar `DATABASE_SSL = "false"` no `fly.toml` para evitar falha de handshake no `node-postgres`.
    - No **Fly Managed Postgres**, seguir a string de conexão TLS fornecida pela plataforma (`sslmode=verify-full` ou `require`).
@@ -386,7 +401,8 @@ CMD ["node", "dist/server.js"]
 ```bash
 # Exemplo de provisionamento de secrets na API/Worker
 flyctl secrets set -a fin4ncy-api \
-  DATABASE_URL="postgres://..." \
+  DATABASE_URL="postgres://fin4ncy_app:<senha-app>@fin4ncy-db.internal:5432/fin4ncy" \
+  DATABASE_MIGRATION_URL="postgres://fin4ncy_migrator:<senha-owner>@fin4ncy-db.internal:5432/fin4ncy" \
   REDIS_PASSWORD="<strong-random-32-bytes>" \
   JWT_PRIVATE_KEY_PEM="$(cat jwt_ed25519_private.pem)" \
   JWT_PUBLIC_KEY_PEM="$(cat jwt_ed25519_public.pem)" \

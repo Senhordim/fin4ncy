@@ -1,4 +1,6 @@
 import { browser } from '$app/environment';
+import { goto } from '$app/navigation';
+import { env } from '$env/dynamic/public';
 import {
   DEFAULT_CURRENCY,
   formatCents,
@@ -10,7 +12,7 @@ import {
   type CopilotSseEvent,
   type TransactionDraft
 } from '@fin4ncy/shared';
-import { ApiError, apiClient, setAccessToken } from '$lib/api/client';
+import { ApiError, apiClient, setAccessToken, setOnAuthLost } from '$lib/api/client';
 import type {
   Account,
   AiConversation,
@@ -26,7 +28,13 @@ import type {
   Transaction,
   UserProfile
 } from '$lib/api/types';
-import { currentMonthKey } from '$lib/utils';
+import {
+  currentMonthKey,
+  getMonthDateRange,
+  shiftMonthKey,
+  shouldRestoreDemoMode,
+  toDateKey
+} from '$lib/utils';
 import {
   computeDemoBudgets,
   createDemoTransactions,
@@ -40,6 +48,12 @@ import { outbox } from './outbox.svelte';
 import { toast } from './toast.svelte';
 
 const DEMO_STORAGE_KEY = 'fin4ncy:demo-mode';
+
+export interface TransactionFilters {
+  q?: string;
+  type?: 'expense' | 'income';
+  needs_review?: boolean;
+}
 
 class AppStore {
   user = $state<UserProfile | null>(null);
@@ -59,6 +73,12 @@ class AppStore {
   accounts = $state<Account[]>([]);
   categories = $state<Category[]>([]);
   transactions = $state<Transaction[]>([]);
+  transactionsNextCursor = $state<string | null>(null);
+  loadingTransactions = $state(false);
+  loadingMoreTransactions = $state(false);
+  transactionFilters = $state<TransactionFilters>({});
+  apiSummary = $state<AnalyticsSummary | null>(null);
+  apiCategoryBreakdown = $state<CategoryBreakdownItem[] | null>(null);
   rules = $state<CategorizationRule[]>([]);
   budgets = $state<BudgetWithProgress[]>([]);
   conversations = $state<AiConversation[]>([]);
@@ -81,6 +101,10 @@ class AppStore {
   });
 
   summary = $derived.by<AnalyticsSummary>(() => {
+    if (!this.isDemoMode && this.apiSummary) {
+      return this.apiSummary;
+    }
+
     const totalBalance = this.accounts.reduce((acc, a) => acc + a.cached_balance_cents, 0);
     let income = 0;
     let expense = 0;
@@ -88,6 +112,7 @@ class AppStore {
 
     for (const tx of this.transactions) {
       if (tx.status === 'voided') continue;
+      if (!toDateKey(tx.occurred_at).startsWith(this.selectedMonth)) continue;
       if (tx.type === 'income') income += tx.amount_cents;
       else if (tx.type === 'expense') expense += tx.amount_cents;
       if (tx.needs_review) needsReview += 1;
@@ -104,11 +129,16 @@ class AppStore {
   });
 
   topExpenseCategories = $derived.by<CategoryBreakdownItem[]>(() => {
+    if (!this.isDemoMode && this.apiCategoryBreakdown !== null) {
+      return this.apiCategoryBreakdown.slice(0, 5);
+    }
+
     const totals = new Map<string, { cents: number; count: number }>();
     let grandTotal = 0;
 
     for (const tx of this.transactions) {
       if (tx.type !== 'expense' || tx.status === 'voided') continue;
+      if (!toDateKey(tx.occurred_at).startsWith(this.selectedMonth)) continue;
       grandTotal += tx.amount_cents;
       const cat = tx.category_id ? this.categoryMap.get(tx.category_id) : undefined;
       // Agrega pela Categoria Pai (nível 1) para visão limpa no dashboard
@@ -200,7 +230,7 @@ class AppStore {
       [/mercado|pao de acucar|carrefour|assai|hortifruti/i, 'cat-food-market', 0.9],
       [/ifood|rappi|delivery|pizza|burger/i, 'cat-food-delivery', 0.89],
       [/cafe|padaria|restaurante|almoco|jantar/i, 'cat-food-rest', 0.78],
-      [/uber|99|taxi|estacionamento/i, 'cat-transport-app', 0.91],
+      [/\b(uber|99app|99pop|99\s*taxi|taxi|estacionamento)\b/i, 'cat-transport-app', 0.91],
       [/posto|gasolina|combustivel|shell|ipiranga/i, 'cat-transport-fuel', 0.9],
       [/netflix|spotify|cinema|disney|prime/i, 'cat-leisure-stream', 0.86],
       [/vivo|claro|tim|energia|aluguel|condominio/i, 'cat-home-bills', 0.88],
@@ -209,24 +239,80 @@ class AppStore {
 
     for (const [regex, catId, score] of heuristics) {
       if (regex.test(description) && this.categoryMap.has(catId)) {
-        return { categoryId: catId, source: 'ai_llm', confidence: score };
+        return { categoryId: catId, source: 'rule', confidence: score };
       }
     }
     return null;
+  }
+
+  async handleAuthLost(): Promise<void> {
+    if (this.isDemoMode) return;
+    const hadSession = this.user !== null;
+    setAccessToken(null);
+    // Preserva a fila offline em IndexedDB quando a sessão expira (pausa sem apagar);
+    // somente logout() explícito limpa o outbox.
+    outbox.setActiveUserId(null);
+    outbox.setPaused(true);
+    this.clearDomainState();
+    if (browser && hadSession) {
+      toast.error('Sessão expirada', 'Faça login novamente para continuar.');
+    }
+    if (browser) {
+      const path = typeof window !== 'undefined' ? window.location.pathname : '';
+      if (!path.startsWith('/login') && !path.startsWith('/register')) {
+        void goto('/login');
+      }
+    }
+  }
+
+  private clearDomainState(): void {
+    this.user = null;
+    this.isDemoMode = false;
+    this.accounts = [];
+    this.categories = [];
+    this.transactions = [];
+    this.transactionsNextCursor = null;
+    this.loadingTransactions = false;
+    this.loadingMoreTransactions = false;
+    this.transactionFilters = {};
+    this.apiSummary = null;
+    this.apiCategoryBreakdown = null;
+    this.rules = [];
+    this.budgets = [];
+    this.suggestedRuleBanner = null;
   }
 
   async bootstrap(): Promise<void> {
     if (this.bootstrapped || !browser) return;
     this.loading = true;
 
+    setOnAuthLost(() => {
+      void this.handleAuthLost();
+    });
+
+    const rawDemoFlag = localStorage.getItem(DEMO_STORAGE_KEY);
+    const isDemoStored = shouldRestoreDemoMode({
+      storedFlag: rawDemoFlag,
+      publicEnableDemo: env.PUBLIC_ENABLE_DEMO,
+      isDev: import.meta.env.DEV
+    });
+    if (rawDemoFlag === '1' && !isDemoStored) {
+      localStorage.removeItem(DEMO_STORAGE_KEY);
+    }
+    if (isDemoStored) {
+      outbox.setPaused(true);
+    }
+
     void outbox.init(async (entry) => {
-      if (this.isDemoMode) return;
+      if (this.isDemoMode) {
+        throw new Error('Outbox paused in Demo mode');
+      }
       await apiClient.createTransaction(entry.payload, entry.idempotency_key);
       await this.refreshAllFromApi();
     });
 
     try {
-      if (localStorage.getItem(DEMO_STORAGE_KEY) === '1') {
+      if (isDemoStored) {
         this.loadDemoDataset();
         return;
       }
@@ -234,7 +320,10 @@ class AppStore {
       const me = await apiClient.me();
       this.user = me;
       this.isDemoMode = false;
+      outbox.setPaused(false);
+      outbox.setActiveUserId(me.id);
       await this.refreshAllFromApi();
+      void outbox.syncAll();
     } catch {
       // Sem sessão ativa: mantém desautenticado (usuário escolhe Login ou Demo)
       this.user = null;
@@ -245,6 +334,7 @@ class AppStore {
   }
 
   enterDemoMode(): void {
+    outbox.setPaused(true);
     this.loadDemoDataset();
     if (browser) localStorage.setItem(DEMO_STORAGE_KEY, '1');
     this.bootstrapped = true;
@@ -256,6 +346,9 @@ class AppStore {
   private loadDemoDataset(): void {
     this.user = DEMO_USER;
     this.isDemoMode = true;
+    this.transactionsNextCursor = null;
+    this.apiSummary = null;
+    this.apiCategoryBreakdown = null;
     this.accounts = DEMO_ACCOUNTS.map((a) => ({ ...a }));
     this.categories = DEMO_CATEGORIES.map((c) => ({ ...c }));
     this.transactions = createDemoTransactions();
@@ -287,23 +380,121 @@ class AppStore {
     this.budgets = computeDemoBudgets(this.demoBudgetSpecs, this.transactions, this.categories);
   }
 
+  private applyCategoryBreakdown(
+    items: CategoryBreakdownItem[],
+    categoriesList: Category[] = this.categories
+  ): void {
+    const catById = new Map(categoriesList.map((c) => [c.id, c]));
+    this.apiCategoryBreakdown = items.map((item) => {
+      const cat = item.category_id ? catById.get(item.category_id) : undefined;
+      return {
+        ...item,
+        color: cat?.color ?? item.color ?? '#64748B',
+        icon: cat?.icon ?? item.icon ?? 'tag'
+      };
+    });
+  }
+
+  async refreshDashboardAnalytics(): Promise<void> {
+    if (this.isDemoMode) {
+      this.recomputeDemoBudgets();
+      return;
+    }
+    const { dateFrom, dateTo } = getMonthDateRange(this.selectedMonth);
+    const [accounts, budgets, summary, byCategory] = await Promise.all([
+      apiClient.listAccounts(),
+      apiClient.listBudgets(this.selectedMonth),
+      apiClient.getSummary(dateFrom, dateTo),
+      apiClient.getByCategory(dateFrom, dateTo, 'expense')
+    ]);
+    this.accounts = accounts;
+    this.budgets = budgets;
+    this.apiSummary = summary;
+    this.applyCategoryBreakdown(byCategory);
+  }
+
+  async setSelectedMonth(monthKey: string): Promise<void> {
+    this.selectedMonth = monthKey;
+    if (this.isDemoMode) {
+      this.recomputeDemoBudgets();
+      return;
+    }
+    const { dateFrom, dateTo } = getMonthDateRange(monthKey);
+    const [summary, byCategory, budgets] = await Promise.all([
+      apiClient.getSummary(dateFrom, dateTo),
+      apiClient.getByCategory(dateFrom, dateTo, 'expense'),
+      apiClient.listBudgets(monthKey)
+    ]);
+    this.apiSummary = summary;
+    this.applyCategoryBreakdown(byCategory);
+    this.budgets = budgets;
+  }
+
+  async shiftSelectedMonth(deltaMonths: number): Promise<void> {
+    await this.setSelectedMonth(shiftMonthKey(this.selectedMonth, deltaMonths));
+  }
+
+  async fetchTransactions(filters?: TransactionFilters): Promise<void> {
+    if (filters !== undefined) {
+      this.transactionFilters = filters;
+    }
+    if (this.isDemoMode) return;
+    this.loadingTransactions = true;
+    try {
+      const txPage = await apiClient.listTransactions({
+        limit: 100,
+        ...this.transactionFilters
+      });
+      this.transactions = txPage.data;
+      this.transactionsNextCursor = txPage.next_cursor ?? null;
+    } finally {
+      this.loadingTransactions = false;
+    }
+  }
+
   async refreshAllFromApi(): Promise<void> {
     if (this.isDemoMode) {
       this.recomputeDemoBudgets();
       return;
     }
-    const [accounts, categories, txPage, rules, budgets] = await Promise.all([
+    const { dateFrom, dateTo } = getMonthDateRange(this.selectedMonth);
+    const [accounts, categories, txPage, rules, budgets, summary, byCategory] = await Promise.all([
       apiClient.listAccounts(),
       apiClient.listCategories(),
-      apiClient.listTransactions({ limit: 100 }),
+      apiClient.listTransactions({ limit: 100, ...this.transactionFilters }),
       apiClient.listRules(),
-      apiClient.listBudgets(this.selectedMonth)
+      apiClient.listBudgets(this.selectedMonth),
+      apiClient.getSummary(dateFrom, dateTo),
+      apiClient.getByCategory(dateFrom, dateTo, 'expense')
     ]);
     this.accounts = accounts;
     this.categories = categories;
     this.transactions = txPage.data;
+    this.transactionsNextCursor = txPage.next_cursor ?? null;
     this.rules = rules;
     this.budgets = budgets;
+    this.apiSummary = summary;
+    this.applyCategoryBreakdown(byCategory, categories);
+  }
+
+  async loadMoreTransactions(): Promise<void> {
+    if (this.isDemoMode || !this.transactionsNextCursor || this.loadingMoreTransactions) {
+      return;
+    }
+    this.loadingMoreTransactions = true;
+    try {
+      const nextPage = await apiClient.listTransactions({
+        limit: 100,
+        cursor: this.transactionsNextCursor,
+        ...this.transactionFilters
+      });
+      const existingIds = new Set(this.transactions.map((t) => t.id));
+      const appended = nextPage.data.filter((t) => !existingIds.has(t.id));
+      this.transactions = [...this.transactions, ...appended];
+      this.transactionsNextCursor = nextPage.next_cursor ?? null;
+    } finally {
+      this.loadingMoreTransactions = false;
+    }
   }
 
   async login(email: string, password: string): Promise<void> {
@@ -312,8 +503,11 @@ class AppStore {
       const auth = await apiClient.login({ email, password });
       this.user = auth.user;
       this.isDemoMode = false;
+      outbox.setPaused(false);
+      outbox.setActiveUserId(auth.user.id);
       if (browser) localStorage.removeItem(DEMO_STORAGE_KEY);
       await this.refreshAllFromApi();
+      void outbox.syncAll();
       toast.success(`Bem-vindo(a), ${auth.user.name}!`);
     } finally {
       this.loading = false;
@@ -326,6 +520,8 @@ class AppStore {
       const auth = await apiClient.register({ name, email, password });
       this.user = auth.user;
       this.isDemoMode = false;
+      outbox.setPaused(false);
+      outbox.setActiveUserId(auth.user.id);
       if (browser) localStorage.removeItem(DEMO_STORAGE_KEY);
       await this.refreshAllFromApi();
       toast.success('Conta criada com sucesso!', {
@@ -337,23 +533,22 @@ class AppStore {
   }
 
   async logout(): Promise<void> {
-    if (!this.isDemoMode) {
+    const wasDemo = this.isDemoMode;
+    if (!wasDemo) {
       try {
         await apiClient.logout();
       } catch {
         // ignore logout error
       }
+      await outbox.clear();
+      outbox.setActiveUserId(null);
+    } else {
+      // Ao sair do Modo Demo, preservar a fila real em IndexedDB intacta
+      outbox.setPaused(false);
     }
     setAccessToken(null);
     if (browser) localStorage.removeItem(DEMO_STORAGE_KEY);
-    this.user = null;
-    this.isDemoMode = false;
-    this.accounts = [];
-    this.categories = [];
-    this.transactions = [];
-    this.rules = [];
-    this.budgets = [];
-    this.suggestedRuleBanner = null;
+    this.clearDomainState();
   }
 
   async createTransaction(input: CreateTransactionInput): Promise<void> {
@@ -422,7 +617,7 @@ class AppStore {
     }
 
     if (!outbox.isOnline) {
-      await outbox.enqueue(input, idempotencyKey);
+      await outbox.enqueue(input, idempotencyKey, this.user?.id ?? null);
       toast.info('Salvo offline na fila', {
         description: 'Será sincronizado automaticamente quando a conexão voltar.'
       });
@@ -435,10 +630,11 @@ class AppStore {
       toast.success('Lançamento salvo', {
         description: saved.description
       });
-      void this.refreshAllFromApi();
+      // Preserva paginação e filtros já carregados no Extrato, atualizando saldos e analytics
+      void this.refreshDashboardAnalytics();
     } catch (err) {
       if (err instanceof ApiError && err.problem.code === 'NETWORK_ERROR') {
-        await outbox.enqueue(input, idempotencyKey);
+        await outbox.enqueue(input, idempotencyKey, this.user?.id ?? null);
         toast.info('Sem conexão — salvo na fila offline', {
           description: 'O lançamento será enviado automaticamente ao reconectar.'
         });
@@ -454,8 +650,9 @@ class AppStore {
 
   async syncOutboxNow(): Promise<void> {
     if (this.isDemoMode) {
-      await outbox.clear();
-      toast.success('Fila sincronizada (Modo Demo)');
+      toast.info('Modo Demo ativo', {
+        description: 'A fila offline real permanece intacta até você entrar na sua conta.'
+      });
       return;
     }
     const res = await outbox.syncAll(async (entry) => {
@@ -798,7 +995,10 @@ class AppStore {
 
     const categoryLabel = this.getCategoryLabel(categoryId);
 
+    const canRevert = this.isDemoMode || previousSnapshot.category_id !== null;
+
     const revert = () => {
+      if (!canRevert) return;
       this.transactions = this.transactions.map((t) =>
         t.id === transactionId ? previousSnapshot : t
       );
@@ -854,9 +1054,23 @@ class AppStore {
       }
       toast.success(`Categoria: ${categoryLabel}`, {
         description: 'Feedback enviado ao motor de categorização.',
-        action: { label: 'Desfazer', onClick: revert }
+        ...(canRevert ? { action: { label: 'Desfazer', onClick: revert } } : {})
       });
-      void apiClient.listBudgets(this.selectedMonth).then((b) => (this.budgets = b));
+      const { dateFrom, dateTo } = getMonthDateRange(this.selectedMonth);
+      void Promise.all([
+        apiClient.listBudgets(this.selectedMonth).then((b) => (this.budgets = b)),
+        apiClient.getSummary(dateFrom, dateTo).then((s) => (this.apiSummary = s)),
+        apiClient.getByCategory(dateFrom, dateTo, 'expense').then((items) => {
+          this.apiCategoryBreakdown = items.map((item) => {
+            const cat = item.category_id ? this.categoryMap.get(item.category_id) : undefined;
+            return {
+              ...item,
+              color: cat?.color ?? item.color ?? '#64748B',
+              icon: cat?.icon ?? item.icon ?? 'tag'
+            };
+          });
+        })
+      ]);
     } catch (err) {
       this.transactions = this.transactions.map((t) =>
         t.id === transactionId ? previousSnapshot : t

@@ -20,6 +20,7 @@ kill_timeout = 30
   LOG_LEVEL = "info"
   REDIS_HOST = "fin4ncy-redis.internal"
   REDIS_PORT = "6379"
+  AI_MOCK_MODE = "false"
   AI_PROVIDER = "deepseek"
   AI_FAST_MODEL = "DeepSeek-V4.1-Flash-1017"
   AI_BALANCED_MODEL = "DeepSeek-V4.1-Flash-1017"
@@ -49,7 +50,7 @@ kill_timeout = 30
     interval = "15s"
     method = "GET"
     timeout = "5s"
-    path = "/health/ready"
+    path = "/health/live"
 
 [metrics]
   port = 9091

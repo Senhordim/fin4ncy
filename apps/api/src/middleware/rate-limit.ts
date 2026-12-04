@@ -13,6 +13,21 @@ export interface RateLimitOptions {
   keyPrefix?: string;
 }
 
+/**
+ * Computes the rate-limit bucket key.
+ * Trusts only authenticated `userId` or Fly Proxy's `fly-client-ip` header
+ * (never spoofable `x-forwarded-for`).
+ */
+export function resolveRateLimitKey(params: {
+  keyPrefix?: string;
+  userId?: string;
+  flyClientIp?: string;
+}): string {
+  const prefix = params.keyPrefix ?? 'global';
+  const identity = params.userId?.trim() || params.flyClientIp?.trim() || 'unknown';
+  return `${prefix}:${identity}`;
+}
+
 export function rateLimit(options: RateLimitOptions) {
   const buckets = new Map<string, RateLimitBucket>();
 
@@ -23,12 +38,11 @@ export function rateLimit(options: RateLimitOptions) {
     }
 
     const now = Date.now();
-    const userId = c.get('userId');
-    const ip =
-      c.req.header('fly-client-ip') ??
-      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
-      'unknown';
-    const key = `${options.keyPrefix ?? 'global'}:${userId ?? ip}`;
+    const key = resolveRateLimitKey({
+      keyPrefix: options.keyPrefix,
+      userId: c.get('userId'),
+      flyClientIp: c.req.header('fly-client-ip'),
+    });
 
     let bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
@@ -49,7 +63,6 @@ export function rateLimit(options: RateLimitOptions) {
       throw tooManyRequests('Too many requests, please retry later.');
     }
 
-    // Periodic lightweight cleanup to avoid unbounded memory growth
     if (buckets.size > 10_000) {
       for (const [k, b] of buckets.entries()) {
         if (b.resetAt <= now) buckets.delete(k);

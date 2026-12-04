@@ -1,4 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
+import { bodyLimit } from 'hono/body-limit';
 import {
   accounts,
   and,
@@ -18,16 +19,26 @@ import {
   withUserContext,
 } from '@fin4ncy/db';
 import {
+  createProblemDetails,
   DEFAULT_AI_CONFIDENCE_THRESHOLD,
+  DEFAULT_TIMEZONE,
+  formatDateInTimezone,
   generateUuidV7,
   normalizeDescription,
 } from '@fin4ncy/shared';
 import { decodeTransactionCursor, encodeTransactionCursor } from '../lib/cursor.js';
-import { notFound, unprocessable } from '../lib/errors.js';
+import { ApiError, conflict, notFound, unprocessable } from '../lib/errors.js';
+import {
+  assertOwnedAccount,
+  assertOwnedCategory,
+  assertOwnedTags,
+} from '../lib/ownership.js';
 import { buildTransferPair, getSignedDelta } from '../lib/transfers.js';
 import { requireAuth } from '../middleware/auth.js';
-import { idempotencyMiddleware } from '../middleware/idempotency.js';
+import { requireIdempotencyMiddleware } from '../middleware/idempotency.js';
+import { rateLimit } from '../middleware/rate-limit.js';
 import {
+  buildEmbeddingText,
   categorizeTransaction,
   parseTransactionText,
   recordCategorizationFeedback,
@@ -163,8 +174,20 @@ transactionRoutes.openapi(listRoute, async (c) => {
     if (query.needs_review !== undefined) {
       conditions.push(eq(transactions.needsReview, query.needs_review));
     }
-    if (query.date_from) conditions.push(gte(transactions.occurredAt, new Date(query.date_from)));
-    if (query.date_to) conditions.push(lte(transactions.occurredAt, new Date(query.date_to)));
+    if (query.date_from) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(query.date_from)) {
+        conditions.push(gte(transactions.occurredOn, query.date_from));
+      } else {
+        conditions.push(gte(transactions.occurredAt, new Date(query.date_from)));
+      }
+    }
+    if (query.date_to) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(query.date_to)) {
+        conditions.push(lte(transactions.occurredOn, query.date_to));
+      } else {
+        conditions.push(lte(transactions.occurredAt, new Date(query.date_to)));
+      }
+    }
     if (query.q) {
       const pattern = `%${query.q.trim()}%`;
       conditions.push(
@@ -231,7 +254,7 @@ const createTransactionRoute = createRoute({
   tags: ['Transactions'],
   summary: 'Create a transaction or atomic transfer pair with auto-categorization',
   security: [{ bearerAuth: [] }],
-  middleware: [idempotencyMiddleware] as const,
+  middleware: [requireIdempotencyMiddleware] as const,
   request: {
     body: {
       required: true,
@@ -271,22 +294,40 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
   const db = c.get('db');
   const body = c.req.valid('json');
   const occurredAt = new Date(body.occurred_at);
-  const occurredOn = occurredAt.toISOString().slice(0, 10);
   const normalizedDesc = normalizeDescription(body.description);
-  const currency = body.currency ?? 'BRL';
+  const idempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
   const created = await withUserContext(db, userId, async (tx) => {
-    const [sourceAccount] = await tx
-      .select()
-      .from(accounts)
-      .where(and(eq(accounts.id, body.account_id), eq(accounts.userId, userId), isNull(accounts.deletedAt)))
+    const sourceAccount = await assertOwnedAccount(tx, userId, body.account_id);
+    if (sourceAccount.isArchived) {
+      throw unprocessable(
+        'Cannot create transactions in an archived account.',
+        [{ field: 'account_id', message: 'Account is archived' }],
+        'ACCOUNT_ARCHIVED',
+      );
+    }
+
+    const accountCurrency = sourceAccount.currency.trim();
+    if (body.currency && body.currency !== accountCurrency) {
+      throw unprocessable(
+        `Transaction currency (${body.currency}) must match account currency (${accountCurrency}).`,
+        [{ field: 'currency', message: `Expected "${accountCurrency}"` }],
+        'CURRENCY_MISMATCH',
+      );
+    }
+    const currency = accountCurrency;
+
+    const [userPrefs] = await tx
+      .select({
+        timezone: users.timezone,
+        aiConfidenceThreshold: users.aiConfidenceThreshold,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
       .limit(1);
 
-    if (!sourceAccount) {
-      throw unprocessable('Source account not found.', [
-        { field: 'account_id', message: 'Account does not exist' },
-      ]);
-    }
+    const userTimezone = userPrefs?.timezone || DEFAULT_TIMEZONE;
+    const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
 
     // Handle atomic transfer pair (out + in)
     if (body.type === 'transfer') {
@@ -296,22 +337,20 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         ]);
       }
 
-      const [destAccount] = await tx
-        .select()
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.id, body.transfer_account_id),
-            eq(accounts.userId, userId),
-            isNull(accounts.deletedAt),
-          ),
-        )
-        .limit(1);
-
-      if (!destAccount) {
-        throw unprocessable('Destination account not found.', [
-          { field: 'transfer_account_id', message: 'Destination account does not exist' },
-        ]);
+      const destAccount = await assertOwnedAccount(tx, userId, body.transfer_account_id);
+      if (destAccount.isArchived) {
+        throw unprocessable(
+          'Cannot transfer to an archived account.',
+          [{ field: 'transfer_account_id', message: 'Destination account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+      if (destAccount.currency.trim() !== currency) {
+        throw unprocessable(
+          `Destination account currency (${destAccount.currency.trim()}) must match source account currency (${currency}).`,
+          [{ field: 'transfer_account_id', message: `Expected currency "${currency}"` }],
+          'CURRENCY_MISMATCH',
+        );
       }
 
       const pair = buildTransferPair({
@@ -370,27 +409,34 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         .where(eq(transactions.id, pair.outTxId))
         .returning();
 
-      await tx
-        .update(accounts)
-        .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${pair.outSignedDelta}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(accounts.id, sourceAccount.id));
+      // Deadlock prevention: always update account balances in deterministic sorted account ID order
+      const balanceUpdates = [
+        { accountId: sourceAccount.id, delta: pair.outSignedDelta },
+        { accountId: destAccount.id, delta: pair.inSignedDelta },
+      ].sort((a, b) => a.accountId.localeCompare(b.accountId));
 
-      await tx
-        .update(accounts)
-        .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${pair.inSignedDelta}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(accounts.id, destAccount.id));
+      for (const upd of balanceUpdates) {
+        await tx
+          .update(accounts)
+          .set({
+            cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${upd.delta}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(accounts.id, upd.accountId), eq(accounts.userId, userId)));
+      }
 
       return linkedOut ?? outTx!;
     }
 
     // Standard expense / income transaction
     let categoryId: string | null = body.category_id ?? null;
+    if (categoryId) {
+      await assertOwnedCategory(tx, userId, categoryId, body.type);
+    }
+    const ownedTagIds =
+      body.tag_ids && body.tag_ids.length > 0
+        ? await assertOwnedTags(tx, userId, body.tag_ids)
+        : [];
     let categorizationSource: 'user' | 'rule' | 'ai_semantic' | 'ai_llm' | 'uncategorized' =
       categoryId ? 'user' : 'uncategorized';
     let confidenceScore: string | null = categoryId ? '1.000' : null;
@@ -399,14 +445,8 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
     let categorizationRuleId: string | null = null;
 
     if (!categoryId) {
-      const [userRow] = await tx
-        .select({ aiConfidenceThreshold: users.aiConfidenceThreshold })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-
-      const threshold = userRow?.aiConfidenceThreshold
-        ? Number(userRow.aiConfidenceThreshold)
+      const threshold = userPrefs?.aiConfidenceThreshold
+        ? Number(userPrefs.aiConfidenceThreshold)
         : DEFAULT_AI_CONFIDENCE_THRESHOLD;
 
       const aiResult = await categorizeTransaction(tx, {
@@ -448,15 +488,16 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         confidenceScore,
         aiRationale,
         needsReview,
+        idempotencyKey,
       })
       .returning();
 
     if (!inserted) throw new Error('Failed to insert transaction');
 
-    if (body.tag_ids && body.tag_ids.length > 0) {
+    if (ownedTagIds.length > 0) {
       await tx
         .insert(transactionTags)
-        .values(body.tag_ids.map((tagId) => ({ transactionId: txId, tagId, userId })))
+        .values(ownedTagIds.map((tagId) => ({ transactionId: txId, tagId, userId })))
         .onConflictDoNothing();
     }
 
@@ -467,12 +508,41 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
         updatedAt: new Date(),
       })
-      .where(eq(accounts.id, sourceAccount.id));
+      .where(and(eq(accounts.id, sourceAccount.id), eq(accounts.userId, userId)));
 
     return inserted;
   });
 
   return c.json({ data: serializeTransaction(created) }, 201);
+});
+
+const MAX_AUDIO_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/x-m4a',
+]);
+
+const aiEndpointRateLimit = rateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'ai' });
+const parseBodyLimit = bodyLimit({
+  maxSize: 11 * 1024 * 1024, // 10 MB audio + multipart overhead
+  onError: (c) =>
+    c.json(
+      createProblemDetails({
+        type: 'https://api.fin4ncy.app/errors/audio-too-large',
+        title: 'Payload Too Large',
+        status: 413,
+        detail: 'Audio upload exceeds the maximum allowed size of 10 MB.',
+        instance: c.req.path,
+        code: 'AUDIO_TOO_LARGE',
+        trace_id: c.get('traceId'),
+      }),
+      413,
+      { 'Content-Type': 'application/problem+json' },
+    ),
 });
 
 // POST /transactions/parse (natural language text or audio -> TransactionDraft)
@@ -482,32 +552,21 @@ const parseTransactionRoute = createRoute({
   tags: ['Transactions', 'AI'],
   summary: 'Parse natural language text or audio into a structured TransactionDraft',
   security: [{ bearerAuth: [] }],
-  request: {
-    body: {
-      required: true,
-      content: {
-        'application/json': {
-          schema: z.object({
-            text: z.string().min(1).max(500),
-            account_id: UuidSchema.optional(),
-          }),
-        },
-        'multipart/form-data': {
-          schema: z.object({
-            audio: z.any().optional(),
-            text: z.string().optional(),
-            account_id: UuidSchema.optional(),
-          }),
-        },
-      },
-    },
-  },
+  middleware: [aiEndpointRateLimit, parseBodyLimit] as const,
   responses: {
     200: {
       description: 'Parsed transaction draft',
       content: {
         'application/json': {
           schema: z.object({ data: TransactionDraftSchema }),
+        },
+      },
+    },
+    413: {
+      description: 'Audio file too large',
+      content: {
+        'application/problem+json': {
+          schema: ErrorResponses[422].content['application/problem+json'].schema,
         },
       },
     },
@@ -541,15 +600,34 @@ transactionRoutes.openapi(parseTransactionRoute, async (c) => {
 
     if (audioField && typeof audioField !== 'string' && 'arrayBuffer' in audioField) {
       const file = audioField as File;
+      const normalizedMime = (file.type || '').trim().toLowerCase().split(';')[0]?.trim() ?? '';
+      if (!ALLOWED_AUDIO_MIME_TYPES.has(normalizedMime)) {
+        throw unprocessable(
+          `Unsupported audio MIME type "${normalizedMime || 'unknown'}".`,
+          [{ field: 'audio', message: 'Supported types: webm, ogg, mp4, mpeg, wav, x-m4a' }],
+          'INVALID_AUDIO_TYPE',
+        );
+      }
+
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (bytes.byteLength === 0) {
         throw unprocessable('Audio file cannot be empty.', [
           { field: 'audio', message: 'Audio file is empty' },
         ]);
       }
+      if (bytes.byteLength > MAX_AUDIO_SIZE_BYTES) {
+        throw new ApiError({
+          status: 413,
+          code: 'AUDIO_TOO_LARGE',
+          title: 'Payload Too Large',
+          detail: 'Audio upload exceeds the maximum allowed size of 10 MB.',
+        });
+      }
+
+      // Item 22: External STT call runs OUTSIDE db.transaction
       const transcription = await transcribeAudio({
         bytes,
-        mimeType: file.type || 'audio/webm',
+        mimeType: normalizedMime,
         filename: file.name,
       });
       text = transcription.text;
@@ -578,12 +656,12 @@ transactionRoutes.openapi(parseTransactionRoute, async (c) => {
     accountId = parsed.data.account_id ?? null;
   }
 
-  const draft = await withUserContext(db, userId, async (tx) => {
-    return parseTransactionText(tx, {
-      userId,
-      text,
-      defaultAccountId: accountId,
-    });
+  // Item 22 + A.1: External LLM parse runs OUTSIDE db.transaction, DB reads use short RLS transactions via runDb
+  const draft = await parseTransactionText(db, {
+    userId,
+    text,
+    defaultAccountId: accountId,
+    runDb: (fn) => withUserContext(db, userId, fn),
   });
 
   return c.json({ data: draft }, 200);
@@ -596,7 +674,7 @@ const quickTransactionRoute = createRoute({
   tags: ['Transactions', 'AI'],
   summary: 'Quick-add transaction from natural language text (creates if confident, otherwise returns draft)',
   security: [{ bearerAuth: [] }],
-  middleware: [idempotencyMiddleware] as const,
+  middleware: [aiEndpointRateLimit, requireIdempotencyMiddleware] as const,
   request: {
     body: {
       required: true,
@@ -642,79 +720,102 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
   const userId = c.get('userId');
   const db = c.get('db');
   const body = c.req.valid('json');
+  const quickIdempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
-  const outcome = await withUserContext(db, userId, async (tx) => {
-    const [userRow] = await tx
-      .select({ aiConfidenceThreshold: users.aiConfidenceThreshold })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-
-    const threshold = userRow?.aiConfidenceThreshold
-      ? Number(userRow.aiConfidenceThreshold)
-      : DEFAULT_AI_CONFIDENCE_THRESHOLD;
-
-    let resolvedAccountId: string | null = body.account_id ?? null;
-    if (resolvedAccountId) {
-      const [acc] = await tx
-        .select({ id: accounts.id })
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.id, resolvedAccountId),
-            eq(accounts.userId, userId),
-            isNull(accounts.deletedAt),
-          ),
-        )
+  // Short transaction 1: read user preferences & resolve default account
+  const { threshold, userTimezone, resolvedAccountId } = await withUserContext(
+    db,
+    userId,
+    async (tx) => {
+      const [userRow] = await tx
+        .select({
+          aiConfidenceThreshold: users.aiConfidenceThreshold,
+          timezone: users.timezone,
+        })
+        .from(users)
+        .where(eq(users.id, userId))
         .limit(1);
-      if (!acc) {
-        throw unprocessable('Account not found.', [
-          { field: 'account_id', message: 'Account does not exist' },
-        ]);
+
+      const userThreshold = userRow?.aiConfidenceThreshold
+        ? Number(userRow.aiConfidenceThreshold)
+        : DEFAULT_AI_CONFIDENCE_THRESHOLD;
+      const tz = userRow?.timezone || DEFAULT_TIMEZONE;
+
+      let accId: string | null = body.account_id ?? null;
+      if (accId) {
+        const acc = await assertOwnedAccount(tx, userId, accId);
+        if (acc.isArchived) {
+          throw unprocessable(
+            'Cannot create transactions in an archived account.',
+            [{ field: 'account_id', message: 'Account is archived' }],
+            'ACCOUNT_ARCHIVED',
+          );
+        }
+      } else {
+        const [firstAcc] = await tx
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(
+            and(
+              eq(accounts.userId, userId),
+              eq(accounts.isArchived, false),
+              isNull(accounts.deletedAt),
+            ),
+          )
+          .limit(1);
+        accId = firstAcc?.id ?? null;
       }
-    } else {
-      const [firstAcc] = await tx
-        .select({ id: accounts.id })
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.userId, userId),
-            eq(accounts.isArchived, false),
-            isNull(accounts.deletedAt),
-          ),
-        )
-        .limit(1);
-      resolvedAccountId = firstAcc?.id ?? null;
-    }
 
-    const draft = await parseTransactionText(tx, {
-      userId,
-      text: body.text.trim(),
-      defaultAccountId: resolvedAccountId,
-    });
+      return { threshold: userThreshold, userTimezone: tz, resolvedAccountId: accId };
+    },
+  );
 
-    const targetAccountId = draft.account_id ?? resolvedAccountId;
+  // Item 22 + A.1: Run external LLM parse OUTSIDE db.transaction, DB reads use short RLS transactions via runDb
+  const draft = await parseTransactionText(db, {
+    userId,
+    text: body.text.trim(),
+    defaultAccountId: resolvedAccountId,
+    runDb: (fn) => withUserContext(db, userId, fn),
+  });
 
-    if (
-      draft.overall_confidence >= threshold &&
-      draft.amount_cents > 0 &&
-      targetAccountId &&
-      draft.type !== 'transfer'
-    ) {
+  const targetAccountId = draft.account_id ?? resolvedAccountId;
+
+  if (
+    draft.overall_confidence >= threshold &&
+    draft.amount_cents > 0 &&
+    targetAccountId &&
+    draft.type !== 'transfer'
+  ) {
+    const draftType = draft.type;
+    // Short transaction 2: persist transaction & update account balance atomically
+    const inserted = await withUserContext(db, userId, async (tx) => {
+      const targetAcc = await assertOwnedAccount(tx, userId, targetAccountId);
+      if (targetAcc.isArchived) {
+        throw unprocessable(
+          'Cannot create transactions in an archived account.',
+          [{ field: 'account_id', message: 'Account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+
       const occurredAt = new Date(draft.occurred_at);
-      const occurredOn = occurredAt.toISOString().slice(0, 10);
+      const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
       const txId = generateUuidV7();
 
-      const [inserted] = await tx
+      if (draft.category_id) {
+        await assertOwnedCategory(tx, userId, draft.category_id, draftType);
+      }
+
+      const [row] = await tx
         .insert(transactions)
         .values({
           id: txId,
           userId,
           accountId: targetAccountId,
           categoryId: draft.category_id ?? null,
-          type: draft.type,
+          type: draftType,
           amountCents: draft.amount_cents,
-          currency: draft.currency,
+          currency: targetAcc.currency.trim(),
           occurredAt,
           occurredOn,
           description: draft.description,
@@ -728,10 +829,11 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
               : draft.overall_confidence.toFixed(3),
           aiRationale: draft.rationale ?? null,
           needsReview: false,
+          idempotencyKey: quickIdempotencyKey,
         })
         .returning();
 
-      if (!inserted) throw new Error('Failed to create quick transaction');
+      if (!row) throw new Error('Failed to create quick transaction');
 
       const signedDelta = getSignedDelta(draft.type, draft.amount_cents);
       await tx
@@ -740,20 +842,16 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
           cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
           updatedAt: new Date(),
         })
-        .where(eq(accounts.id, targetAccountId));
+        .where(and(eq(accounts.id, targetAccountId), eq(accounts.userId, userId)));
 
-      return { status: 'created' as const, transaction: inserted, draft };
-    }
+      return row;
+    });
 
-    return { status: 'needs_confirmation' as const, draft };
-  });
-
-  if (outcome.status === 'created') {
     return c.json(
       {
         status: 'created' as const,
-        transaction: serializeTransaction(outcome.transaction),
-        draft: outcome.draft,
+        transaction: serializeTransaction(inserted),
+        draft,
       },
       201,
     );
@@ -762,7 +860,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
   return c.json(
     {
       status: 'needs_confirmation' as const,
-      draft: outcome.draft,
+      draft,
     },
     200,
   );
@@ -847,45 +945,122 @@ transactionRoutes.openapi(updateRoute, async (c) => {
       .select()
       .from(transactions)
       .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .for('update')
       .limit(1);
 
     if (!existing) return null;
 
-    const occurredAt = body.occurred_at ? new Date(body.occurred_at) : undefined;
+    let counterpart: typeof transactions.$inferSelect | null = null;
+    if (existing.type === 'transfer') {
+      if (!existing.counterpartTransactionId) {
+        throw conflict(
+          'Transfer counterpart transaction is missing or deleted.',
+          'TRANSFER_PAIR_BROKEN',
+        );
+      }
+      const [foundCounterpart] = await tx
+        .select()
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.id, existing.counterpartTransactionId),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .for('update')
+        .limit(1);
+      if (!foundCounterpart) {
+        throw conflict(
+          'Transfer counterpart transaction is missing or deleted.',
+          'TRANSFER_PAIR_BROKEN',
+        );
+      }
+      counterpart = foundCounterpart;
+    }
+
+    let occurredAt: Date | undefined;
+    let occurredOn: string | undefined;
+    if (body.occurred_at) {
+      occurredAt = new Date(body.occurred_at);
+      const [userRow] = await tx
+        .select({ timezone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      occurredOn = formatDateInTimezone(occurredAt, userRow?.timezone || DEFAULT_TIMEZONE);
+    }
+
+    const patchFields = {
+      ...(body.amount_cents !== undefined ? { amountCents: body.amount_cents } : {}),
+      ...(body.description !== undefined
+        ? {
+            description: body.description.trim(),
+            normalizedDescription: normalizeDescription(body.description),
+          }
+        : {}),
+      ...(body.merchant_name !== undefined ? { merchantName: body.merchant_name } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      ...(occurredAt && occurredOn ? { occurredAt, occurredOn } : {}),
+      updatedAt: new Date(),
+    };
+
     const [row] = await tx
       .update(transactions)
-      .set({
-        ...(body.amount_cents !== undefined ? { amountCents: body.amount_cents } : {}),
-        ...(body.description !== undefined
-          ? {
-              description: body.description.trim(),
-              normalizedDescription: normalizeDescription(body.description),
-            }
-          : {}),
-        ...(body.merchant_name !== undefined ? { merchantName: body.merchant_name } : {}),
-        ...(body.notes !== undefined ? { notes: body.notes } : {}),
-        ...(occurredAt
-          ? { occurredAt, occurredOn: occurredAt.toISOString().slice(0, 10) }
-          : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(transactions.id, id))
+      .set(patchFields)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
       .returning();
 
+    if (!row) return null;
+
+    const accountDiffs: Array<{ accountId: string; diff: number }> = [];
     if (body.amount_cents !== undefined && body.amount_cents !== existing.amountCents) {
       const oldDelta = getSignedDelta(existing.type, existing.amountCents, existing.transferDirection);
       const newDelta = getSignedDelta(existing.type, body.amount_cents, existing.transferDirection);
-      const diff = newDelta - oldDelta;
+      accountDiffs.push({ accountId: existing.accountId, diff: newDelta - oldDelta });
+    }
+
+    if (counterpart) {
+      const [updatedCounterpart] = await tx
+        .update(transactions)
+        .set(patchFields)
+        .where(
+          and(
+            eq(transactions.id, counterpart.id),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .returning();
+
+      if (updatedCounterpart && body.amount_cents !== undefined && body.amount_cents !== counterpart.amountCents) {
+        const oldCpDelta = getSignedDelta(
+          counterpart.type,
+          counterpart.amountCents,
+          counterpart.transferDirection,
+        );
+        const newCpDelta = getSignedDelta(
+          counterpart.type,
+          body.amount_cents,
+          counterpart.transferDirection,
+        );
+        accountDiffs.push({ accountId: counterpart.accountId, diff: newCpDelta - oldCpDelta });
+      }
+    }
+
+    // Deadlock prevention: update account balances in deterministic sorted account ID order
+    accountDiffs.sort((a, b) => a.accountId.localeCompare(b.accountId));
+    for (const item of accountDiffs) {
       await tx
         .update(accounts)
         .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${diff}`,
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${item.diff}`,
           updatedAt: new Date(),
         })
-        .where(eq(accounts.id, existing.accountId));
+        .where(and(eq(accounts.id, item.accountId), eq(accounts.userId, userId)));
     }
 
-    return row ?? null;
+    return row;
   });
 
   if (!updated) throw notFound('Transaction not found.');
@@ -916,6 +1091,7 @@ transactionRoutes.openapi(deleteRoute, async (c) => {
       .select()
       .from(transactions)
       .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .for('update')
       .limit(1);
 
     if (!existing) return false;
@@ -932,28 +1108,52 @@ transactionRoutes.openapi(deleteRoute, async (c) => {
             isNull(transactions.deletedAt),
           ),
         )
+        .for('update')
         .limit(1);
       if (counterpart) toDelete.push(counterpart);
     }
 
     const now = new Date();
+    let deletedCount = 0;
+    const balanceReversals: Array<{ accountId: string; signedDelta: number }> = [];
+
+    // Deadlock prevention: sort transaction legs deterministically before updating
+    toDelete.sort((a, b) => a.id.localeCompare(b.id));
     for (const item of toDelete) {
-      await tx
+      const updatedRows = await tx
         .update(transactions)
         .set({ deletedAt: now, updatedAt: now })
-        .where(eq(transactions.id, item.id));
+        .where(
+          and(
+            eq(transactions.id, item.id),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .returning({ id: transactions.id });
 
-      const signedDelta = getSignedDelta(item.type, item.amountCents, item.transferDirection);
+      if (updatedRows.length > 0) {
+        deletedCount += 1;
+        balanceReversals.push({
+          accountId: item.accountId,
+          signedDelta: getSignedDelta(item.type, item.amountCents, item.transferDirection),
+        });
+      }
+    }
+
+    // Deadlock prevention: update account balances in deterministic sorted account ID order
+    balanceReversals.sort((a, b) => a.accountId.localeCompare(b.accountId));
+    for (const rev of balanceReversals) {
       await tx
         .update(accounts)
         .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${signedDelta}`,
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${rev.signedDelta}`,
           updatedAt: now,
         })
-        .where(eq(accounts.id, item.accountId));
+        .where(and(eq(accounts.id, rev.accountId), eq(accounts.userId, userId)));
     }
 
-    return true;
+    return deletedCount > 0;
   });
 
   if (!deleted) throw notFound('Transaction not found.');
@@ -1018,19 +1218,7 @@ transactionRoutes.openapi(recategorizeRoute, async (c) => {
       ]);
     }
 
-    const [cat] = await tx
-      .select({ id: categories.id })
-      .from(categories)
-      .where(
-        and(eq(categories.id, category_id), eq(categories.userId, userId), isNull(categories.deletedAt)),
-      )
-      .limit(1);
-
-    if (!cat) {
-      throw unprocessable('Category not found.', [
-        { field: 'category_id', message: 'Category does not exist' },
-      ]);
-    }
+    await assertOwnedCategory(tx, userId, category_id, existing.type);
 
     const [updatedTx] = await tx
       .update(transactions)
@@ -1058,9 +1246,12 @@ transactionRoutes.openapi(recategorizeRoute, async (c) => {
       transaction: updatedTx!,
       feedbackId: feedback.feedbackId,
       suggestedRule: feedback.suggestedRule,
-      embeddingText: existing.merchantName
-        ? `${existing.merchantName} ${existing.description}`
-        : existing.description,
+      embeddingText: buildEmbeddingText({
+        description: existing.description,
+        merchantName: existing.merchantName,
+        amountCents: existing.amountCents,
+        type: existing.type,
+      }),
     };
   });
 

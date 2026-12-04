@@ -2,6 +2,7 @@
   import '../app.css';
   import type { Snippet } from 'svelte';
   import { onMount } from 'svelte';
+  import { browser } from '$app/environment';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { app } from '$lib/stores/app.svelte';
@@ -16,9 +17,19 @@
   const isAuthRoute = $derived(
     page.url.pathname.startsWith('/login') || page.url.pathname.startsWith('/register')
   );
+  const isOfflineRoute = $derived(page.url.pathname.startsWith('/offline'));
 
   onMount(async () => {
     theme.init();
+    if (browser) {
+      void import('virtual:pwa-register')
+        .then(({ registerSW }) => {
+          registerSW({ immediate: true });
+        })
+        .catch(() => {
+          // ignore SW registration failure in unsupported environments
+        });
+    }
     await app.bootstrap();
     if (page.url.searchParams.get('quickAdd') === '1' && app.isAuthenticated) {
       app.quickAddOpen = true;
@@ -26,7 +37,7 @@
   });
 
   $effect(() => {
-    if (!app.bootstrapped) return;
+    if (!app.bootstrapped || isOfflineRoute) return;
     if (!app.isAuthenticated && !isAuthRoute) {
       void goto('/login');
     } else if (app.isAuthenticated && isAuthRoute) {
@@ -35,7 +46,7 @@
   });
 </script>
 
-{#if isAuthRoute}
+{#if isAuthRoute || isOfflineRoute}
   <div class="min-h-dvh bg-background text-foreground">
     {@render children()}
   </div>

@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, asc, categories, eq, isNull, withUserContext } from '@fin4ncy/db';
 import { generateUuidV7, slugify } from '@fin4ncy/shared';
-import { notFound, unprocessable } from '../lib/errors.js';
+import { conflict, notFound, unprocessable } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createRouter } from '../types.js';
 import { CategoryKindSchema, ErrorResponses, HexColorSchema, UuidSchema } from './schemas.js';
@@ -275,6 +275,7 @@ const deleteCategoryRoute = createRoute({
   responses: {
     204: { description: 'Category soft-deleted' },
     404: ErrorResponses[404],
+    409: ErrorResponses[409],
   },
 });
 
@@ -284,6 +285,25 @@ categoryRoutes.openapi(deleteCategoryRoute, async (c) => {
   const { id } = c.req.valid('param');
 
   const deleted = await withUserContext(db, userId, async (tx) => {
+    const activeChildren = await tx
+      .select({ id: categories.id })
+      .from(categories)
+      .where(
+        and(
+          eq(categories.parentId, id),
+          eq(categories.userId, userId),
+          isNull(categories.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (activeChildren.length > 0) {
+      throw conflict(
+        'Cannot delete category with active subcategories.',
+        'CATEGORY_HAS_CHILDREN',
+      );
+    }
+
     const [row] = await tx
       .update(categories)
       .set({ deletedAt: new Date(), isArchived: true, updatedAt: new Date() })

@@ -1,10 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { createDb, type DbClient } from '@fin4ncy/db';
+import { generateUuidV7 } from '@fin4ncy/shared';
 import { getAllowedOrigins, getEnv } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
-import { rateLimit } from './middleware/rate-limit.js';
 import { accountRoutes } from './routes/accounts.js';
 import { aiCopilotRoutes } from './routes/ai-copilot.js';
 import { analyticsRoutes } from './routes/analytics.js';
@@ -46,19 +45,20 @@ export function createApp(options: CreateAppOptions = {}) {
     }),
   );
 
-  // Inject DB client & traceId on every request
+  // Inject DB client & sanitized traceId on every request
+  const REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
   app.use('*', async (c, next) => {
-    const traceId = c.req.header('x-request-id') ?? randomUUID();
+    const incomingId = c.req.header('x-request-id')?.trim();
+    const traceId = incomingId && REQUEST_ID_RE.test(incomingId) ? incomingId : generateUuidV7();
     c.set('db', db);
     c.set('traceId', traceId);
     c.header('X-Trace-Id', traceId);
     await next();
   });
 
-  // Global rate limit for /api/v1
-  app.use('/api/v1/*', rateLimit({ windowMs: 60_000, max: 120, keyPrefix: 'api' }));
-
   // Error & 404 handlers (RFC 7807)
+  // Note: Authenticated routes apply per-userId rateLimit AFTER requireAuth (Item 13);
+  // public /auth/* routes apply IP-based authRateLimit.
   app.onError(errorHandler);
   app.notFound(notFoundHandler);
 

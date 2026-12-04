@@ -1,0 +1,22 @@
+# Fly.io STAGING configuration for fin4ncy-redis-staging (Internal 6PN only — no public IP)
+app = "fin4ncy-redis-staging"
+primary_region = "gru"
+
+[build]
+  image = "redis:7-alpine"
+
+[[files]]
+  guest_path = "/usr/local/etc/redis/redis.conf"
+  local_path = "redis.conf"
+
+[processes]
+  app = "sh -c 'exec redis-server /usr/local/etc/redis/redis.conf --requirepass \"$REDIS_PASSWORD\"'"
+
+[[mounts]]
+  source = "fin4ncy_redis_staging_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
