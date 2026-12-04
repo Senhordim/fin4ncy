@@ -43,6 +43,19 @@ export function resolveRedisConnection(): ConnectionOptions | null {
     }
   }
 
+  const redisHost = process.env.REDIS_HOST?.trim();
+  if (redisHost) {
+    const rawPort = process.env.REDIS_PORT?.trim();
+    const port = rawPort ? Number(rawPort) : 6379;
+    const password = process.env.REDIS_PASSWORD?.trim();
+    return {
+      host: redisHost,
+      port: Number.isFinite(port) && port > 0 ? port : 6379,
+      ...(password ? { password } : {}),
+      maxRetriesPerRequest: null,
+    };
+  }
+
   return null;
 }
 

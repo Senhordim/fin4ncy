@@ -20,20 +20,36 @@ concurrency:
 
 jobs:
   verify:
-    name: Pre-deploy Verification
+    name: Full CI Verification (Typecheck, Build, Tests & AI Evals)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
-      - uses: actions/setup-node@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm test
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build workspaces
+        run: pnpm build
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: AI Evals Gate (deterministic / mock mode)
+        run: pnpm --filter @fin4ncy/api test:evals
+        env:
+          AI_MOCK_MODE: "true"
 
   deploy-staging:
     name: Deploy Staging (gru)
@@ -43,28 +59,24 @@ jobs:
     environment: staging
     steps:
       - uses: actions/checkout@v4
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
 
-      - name: Deploy fin4ncy-api-stg (API + Worker + Migrations)
+      - name: Deploy fin4ncy-api-staging (API + Worker + Migrations)
         run: |
           flyctl deploy \
-            --app fin4ncy-api-stg \
-            --config apps/api/fly.toml \
+            --config apps/api/fly.staging.toml \
             --remote-only \
             --wait-timeout 300
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_STAGING }}
 
       - name: Smoke Test API Staging (/health/ready)
-        run: curl -fsS --retry 5 --retry-delay 5 https://api-stg.fin4ncy.app/health/ready
+        run: curl -fsS --retry 5 --retry-delay 5 https://api-staging.fin4ncy.app/health/ready
 
-      - name: Deploy fin4ncy-web-stg (SvelteKit PWA)
+      - name: Deploy fin4ncy-web-staging (SvelteKit PWA)
         run: |
           flyctl deploy \
-            --app fin4ncy-web-stg \
-            --config apps/web/fly.toml \
-            --build-arg PUBLIC_API_BASE_URL=https://api-stg.fin4ncy.app/api/v1 \
-            --build-arg VITE_API_BASE_URL=https://api-stg.fin4ncy.app/api/v1 \
+            --config apps/web/fly.staging.toml \
             --remote-only \
             --wait-timeout 300
         env:
@@ -78,7 +90,7 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
 
       - name: Deploy fin4ncy-api (API + Worker + Migrations)
         run: |

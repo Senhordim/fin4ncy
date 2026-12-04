@@ -170,17 +170,14 @@ export function startWorker(): StartedWorker {
   return { worker, receiptOcrWorker, shutdown };
 }
 
-const isDirectEntry =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (isDirectEntry) {
-  const { shutdown } = startWorker();
+export function bootWorker(): StartedWorker {
+  const started = startWorker();
   console.log(`[worker] listening on queues "${AI_EMBEDDINGS_QUEUE}", "${RECEIPT_OCR_QUEUE}"`);
 
   const handleSignal = (signal: NodeJS.Signals) => {
     console.log(`[worker] received ${signal}, shutting down gracefully...`);
-    void shutdown()
+    void started
+      .shutdown()
       .then(() => process.exit(0))
       .catch((err: unknown) => {
         console.error('[worker] error during shutdown:', err);
@@ -190,4 +187,14 @@ if (isDirectEntry) {
 
   process.on('SIGTERM', () => handleSignal('SIGTERM'));
   process.on('SIGINT', () => handleSignal('SIGINT'));
+
+  return started;
+}
+
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectEntry) {
+  bootWorker();
 }
