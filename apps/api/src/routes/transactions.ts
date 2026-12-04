@@ -1,0 +1,797 @@
+import { createRoute, z } from '@hono/zod-openapi';
+import {
+  accounts,
+  and,
+  categories,
+  desc,
+  eq,
+  gte,
+  ilike,
+  inArray,
+  isNull,
+  lte,
+  or,
+  sql,
+  transactions,
+  transactionTags,
+  users,
+  withUserContext,
+} from '@fin4ncy/db';
+import {
+  DEFAULT_AI_CONFIDENCE_THRESHOLD,
+  generateUuidV7,
+  normalizeDescription,
+} from '@fin4ncy/shared';
+import { decodeTransactionCursor, encodeTransactionCursor } from '../lib/cursor.js';
+import { notFound, unprocessable } from '../lib/errors.js';
+import { buildTransferPair, getSignedDelta } from '../lib/transfers.js';
+import { requireAuth } from '../middleware/auth.js';
+import { idempotencyMiddleware } from '../middleware/idempotency.js';
+import {
+  categorizeTransaction,
+  recordCategorizationFeedback,
+} from '../modules/ai/index.js';
+import { enqueueEmbeddingJob } from '../worker/queues.js';
+import { createRouter } from '../types.js';
+import {
+  CategorizationSourceSchema,
+  CurrencySchema,
+  CursorPaginationSchema,
+  ErrorResponses,
+  PositiveCentsSchema,
+  TransactionTypeSchema,
+  UuidSchema,
+} from './schemas.js';
+
+const transactionRoutes = createRouter();
+transactionRoutes.use('*', requireAuth);
+
+const TransactionSchema = z
+  .object({
+    id: UuidSchema,
+    account_id: UuidSchema,
+    category_id: UuidSchema.nullable(),
+    type: TransactionTypeSchema,
+    transfer_direction: z.enum(['in', 'out']).nullable(),
+    transfer_group_id: UuidSchema.nullable(),
+    counterpart_transaction_id: UuidSchema.nullable(),
+    amount_cents: PositiveCentsSchema,
+    currency: CurrencySchema,
+    occurred_at: z.string(),
+    occurred_on: z.string(),
+    description: z.string(),
+    merchant_name: z.string().nullable(),
+    notes: z.string().nullable(),
+    categorization_source: CategorizationSourceSchema,
+    confidence_score: z.number().nullable(),
+    ai_rationale: z.string().nullable(),
+    needs_review: z.boolean(),
+    created_at: z.string(),
+    updated_at: z.string(),
+  })
+  .openapi('Transaction');
+
+const SuggestedRuleSchema = z
+  .object({
+    name: z.string(),
+    match_field: z.enum(['description', 'merchant_name']),
+    match_operator: z.enum(['contains', 'equals']),
+    match_value: z.string(),
+    category_id: UuidSchema,
+    occurrences: z.number().int(),
+  })
+  .openapi('SuggestedRule');
+
+function serializeTransaction(tx: typeof transactions.$inferSelect) {
+  return {
+    id: tx.id,
+    account_id: tx.accountId,
+    category_id: tx.categoryId,
+    type: tx.type,
+    transfer_direction: tx.transferDirection,
+    transfer_group_id: tx.transferGroupId,
+    counterpart_transaction_id: tx.counterpartTransactionId,
+    amount_cents: tx.amountCents,
+    currency: tx.currency.trim(),
+    occurred_at: tx.occurredAt.toISOString(),
+    occurred_on: tx.occurredOn,
+    description: tx.description,
+    merchant_name: tx.merchantName,
+    notes: tx.notes,
+    categorization_source: tx.categorizationSource,
+    confidence_score: tx.confidenceScore !== null ? Number(tx.confidenceScore) : null,
+    ai_rationale: tx.aiRationale,
+    needs_review: tx.needsReview,
+    created_at: tx.createdAt.toISOString(),
+    updated_at: tx.updatedAt.toISOString(),
+  };
+}
+
+// GET /transactions (cursor-paginated)
+const listRoute = createRoute({
+  method: 'get',
+  path: '/',
+  tags: ['Transactions'],
+  summary: 'List transactions with cursor pagination and filters',
+  security: [{ bearerAuth: [] }],
+  request: {
+    query: z.object({
+      cursor: z.string().optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(25),
+      account_id: UuidSchema.optional(),
+      category_id: UuidSchema.optional(),
+      type: TransactionTypeSchema.optional(),
+      needs_review: z
+        .enum(['true', 'false'])
+        .optional()
+        .transform((v) => (v === undefined ? undefined : v === 'true')),
+      q: z.string().max(120).optional(),
+      date_from: z.string().optional(),
+      date_to: z.string().optional(),
+    }),
+  },
+  responses: {
+    200: {
+      description: 'Paginated transactions',
+      content: {
+        'application/json': {
+          schema: z.object({
+            data: z.array(TransactionSchema),
+            pagination: CursorPaginationSchema,
+          }),
+        },
+      },
+    },
+    400: ErrorResponses[400],
+  },
+});
+
+transactionRoutes.openapi(listRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const query = c.req.valid('query');
+  const cursor = query.cursor ? decodeTransactionCursor(query.cursor) : null;
+
+  const rows = await withUserContext(db, userId, async (tx) => {
+    const conditions = [eq(transactions.userId, userId), isNull(transactions.deletedAt)];
+
+    if (query.account_id) conditions.push(eq(transactions.accountId, query.account_id));
+    if (query.type) conditions.push(eq(transactions.type, query.type));
+    if (query.needs_review !== undefined) {
+      conditions.push(eq(transactions.needsReview, query.needs_review));
+    }
+    if (query.date_from) conditions.push(gte(transactions.occurredAt, new Date(query.date_from)));
+    if (query.date_to) conditions.push(lte(transactions.occurredAt, new Date(query.date_to)));
+    if (query.q) {
+      const pattern = `%${query.q.trim()}%`;
+      conditions.push(
+        or(ilike(transactions.description, pattern), ilike(transactions.merchantName, pattern))!,
+      );
+    }
+
+    if (query.category_id) {
+      const subcats = await tx
+        .select({ id: categories.id })
+        .from(categories)
+        .where(
+          and(
+            eq(categories.userId, userId),
+            eq(categories.parentId, query.category_id),
+            isNull(categories.deletedAt),
+          ),
+        );
+      const ids = [query.category_id, ...subcats.map((s) => s.id)];
+      conditions.push(inArray(transactions.categoryId, ids));
+    }
+
+    if (cursor) {
+      const cursorDate = new Date(cursor.occurredAt);
+      conditions.push(
+        sql`(${transactions.occurredAt}, ${transactions.id}) < (${cursorDate}, ${cursor.id}::uuid)`,
+      );
+    }
+
+    return tx
+      .select()
+      .from(transactions)
+      .where(and(...conditions))
+      .orderBy(desc(transactions.occurredAt), desc(transactions.id))
+      .limit(query.limit + 1);
+  });
+
+  const hasMore = rows.length > query.limit;
+  const pageItems = hasMore ? rows.slice(0, query.limit) : rows;
+  const last = pageItems[pageItems.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeTransactionCursor({ occurredAt: last.occurredAt.toISOString(), id: last.id })
+      : null;
+
+  return c.json(
+    {
+      data: pageItems.map(serializeTransaction),
+      pagination: {
+        next_cursor: nextCursor,
+        prev_cursor: null,
+        has_more: hasMore,
+        limit: query.limit,
+      },
+    },
+    200,
+  );
+});
+
+// POST /transactions
+const createTransactionRoute = createRoute({
+  method: 'post',
+  path: '/',
+  tags: ['Transactions'],
+  summary: 'Create a transaction or atomic transfer pair with auto-categorization',
+  security: [{ bearerAuth: [] }],
+  middleware: [idempotencyMiddleware] as const,
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            account_id: UuidSchema,
+            transfer_account_id: UuidSchema.optional(),
+            type: TransactionTypeSchema,
+            amount_cents: PositiveCentsSchema,
+            currency: CurrencySchema.optional(),
+            description: z.string().min(1).max(255),
+            merchant_name: z.string().max(160).nullable().optional(),
+            notes: z.string().max(1000).nullable().optional(),
+            occurred_at: z.string().datetime(),
+            category_id: UuidSchema.nullable().optional(),
+            tag_ids: z.array(UuidSchema).optional(),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    201: {
+      description: 'Transaction created',
+      content: {
+        'application/json': { schema: z.object({ data: TransactionSchema }) },
+      },
+    },
+    409: ErrorResponses[409],
+    422: ErrorResponses[422],
+  },
+});
+
+transactionRoutes.openapi(createTransactionRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const body = c.req.valid('json');
+  const occurredAt = new Date(body.occurred_at);
+  const occurredOn = occurredAt.toISOString().slice(0, 10);
+  const normalizedDesc = normalizeDescription(body.description);
+  const currency = body.currency ?? 'BRL';
+
+  const created = await withUserContext(db, userId, async (tx) => {
+    const [sourceAccount] = await tx
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.id, body.account_id), eq(accounts.userId, userId), isNull(accounts.deletedAt)))
+      .limit(1);
+
+    if (!sourceAccount) {
+      throw unprocessable('Source account not found.', [
+        { field: 'account_id', message: 'Account does not exist' },
+      ]);
+    }
+
+    // Handle atomic transfer pair (out + in)
+    if (body.type === 'transfer') {
+      if (!body.transfer_account_id) {
+        throw unprocessable('transfer_account_id is required for transfer transactions.', [
+          { field: 'transfer_account_id', message: 'Required when type is transfer' },
+        ]);
+      }
+
+      const [destAccount] = await tx
+        .select()
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.id, body.transfer_account_id),
+            eq(accounts.userId, userId),
+            isNull(accounts.deletedAt),
+          ),
+        )
+        .limit(1);
+
+      if (!destAccount) {
+        throw unprocessable('Destination account not found.', [
+          { field: 'transfer_account_id', message: 'Destination account does not exist' },
+        ]);
+      }
+
+      const pair = buildTransferPair({
+        sourceAccountId: sourceAccount.id,
+        destinationAccountId: destAccount.id,
+        amountCents: body.amount_cents,
+      });
+
+      const [outTx] = await tx
+        .insert(transactions)
+        .values({
+          id: pair.outTxId,
+          userId,
+          accountId: sourceAccount.id,
+          categoryId: null,
+          type: 'transfer',
+          transferDirection: 'out',
+          transferGroupId: pair.transferGroupId,
+          amountCents: body.amount_cents,
+          currency,
+          occurredAt,
+          occurredOn,
+          description: body.description.trim(),
+          normalizedDescription: normalizedDesc,
+          merchantName: body.merchant_name?.trim() ?? null,
+          notes: body.notes ?? null,
+          categorizationSource: 'uncategorized',
+          needsReview: false,
+        })
+        .returning();
+
+      await tx.insert(transactions).values({
+        id: pair.inTxId,
+        userId,
+        accountId: destAccount.id,
+        categoryId: null,
+        type: 'transfer',
+        transferDirection: 'in',
+        transferGroupId: pair.transferGroupId,
+        counterpartTransactionId: pair.outTxId,
+        amountCents: body.amount_cents,
+        currency,
+        occurredAt,
+        occurredOn,
+        description: body.description.trim(),
+        normalizedDescription: normalizedDesc,
+        merchantName: body.merchant_name?.trim() ?? null,
+        notes: body.notes ?? null,
+        categorizationSource: 'uncategorized',
+        needsReview: false,
+      });
+
+      const [linkedOut] = await tx
+        .update(transactions)
+        .set({ counterpartTransactionId: pair.inTxId })
+        .where(eq(transactions.id, pair.outTxId))
+        .returning();
+
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${pair.outSignedDelta}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(accounts.id, sourceAccount.id));
+
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${pair.inSignedDelta}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(accounts.id, destAccount.id));
+
+      return linkedOut ?? outTx!;
+    }
+
+    // Standard expense / income transaction
+    let categoryId: string | null = body.category_id ?? null;
+    let categorizationSource: 'user' | 'rule' | 'ai_semantic' | 'ai_llm' | 'uncategorized' =
+      categoryId ? 'user' : 'uncategorized';
+    let confidenceScore: string | null = categoryId ? '1.000' : null;
+    let aiRationale: string | null = null;
+    let needsReview = false;
+    let categorizationRuleId: string | null = null;
+
+    if (!categoryId) {
+      const [userRow] = await tx
+        .select({ aiConfidenceThreshold: users.aiConfidenceThreshold })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+
+      const threshold = userRow?.aiConfidenceThreshold
+        ? Number(userRow.aiConfidenceThreshold)
+        : DEFAULT_AI_CONFIDENCE_THRESHOLD;
+
+      const aiResult = await categorizeTransaction(tx, {
+        userId,
+        description: body.description,
+        merchantName: body.merchant_name ?? null,
+        amountCents: body.amount_cents,
+        type: body.type,
+        confidenceThreshold: threshold,
+      });
+
+      categoryId = aiResult.categoryId;
+      categorizationSource = aiResult.categorizationSource;
+      confidenceScore = aiResult.confidenceScore.toFixed(3);
+      aiRationale = aiResult.rationale ?? null;
+      needsReview = aiResult.needsReview;
+      categorizationRuleId = aiResult.matchedRuleId ?? null;
+    }
+
+    const txId = generateUuidV7();
+    const [inserted] = await tx
+      .insert(transactions)
+      .values({
+        id: txId,
+        userId,
+        accountId: sourceAccount.id,
+        categoryId,
+        type: body.type,
+        amountCents: body.amount_cents,
+        currency,
+        occurredAt,
+        occurredOn,
+        description: body.description.trim(),
+        normalizedDescription: normalizedDesc,
+        merchantName: body.merchant_name?.trim() ?? null,
+        notes: body.notes ?? null,
+        categorizationSource,
+        categorizationRuleId,
+        confidenceScore,
+        aiRationale,
+        needsReview,
+      })
+      .returning();
+
+    if (!inserted) throw new Error('Failed to insert transaction');
+
+    if (body.tag_ids && body.tag_ids.length > 0) {
+      await tx
+        .insert(transactionTags)
+        .values(body.tag_ids.map((tagId) => ({ transactionId: txId, tagId, userId })))
+        .onConflictDoNothing();
+    }
+
+    const signedDelta = getSignedDelta(body.type, body.amount_cents);
+    await tx
+      .update(accounts)
+      .set({
+        cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
+        updatedAt: new Date(),
+      })
+      .where(eq(accounts.id, sourceAccount.id));
+
+    return inserted;
+  });
+
+  return c.json({ data: serializeTransaction(created) }, 201);
+});
+
+// GET /transactions/:id
+const getRoute = createRoute({
+  method: 'get',
+  path: '/{id}',
+  tags: ['Transactions'],
+  summary: 'Get transaction by ID',
+  security: [{ bearerAuth: [] }],
+  request: { params: z.object({ id: UuidSchema }) },
+  responses: {
+    200: {
+      description: 'Transaction details',
+      content: { 'application/json': { schema: z.object({ data: TransactionSchema }) } },
+    },
+    404: ErrorResponses[404],
+  },
+});
+
+transactionRoutes.openapi(getRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const { id } = c.req.valid('param');
+
+  const row = await withUserContext(db, userId, async (tx) => {
+    const [found] = await tx
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .limit(1);
+    return found;
+  });
+
+  if (!row) throw notFound('Transaction not found.');
+  return c.json({ data: serializeTransaction(row) }, 200);
+});
+
+// PATCH /transactions/:id
+const updateRoute = createRoute({
+  method: 'patch',
+  path: '/{id}',
+  tags: ['Transactions'],
+  summary: 'Update transaction fields and reconcile account balance if amount changed',
+  security: [{ bearerAuth: [] }],
+  request: {
+    params: z.object({ id: UuidSchema }),
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            amount_cents: PositiveCentsSchema.optional(),
+            description: z.string().min(1).max(255).optional(),
+            merchant_name: z.string().max(160).nullable().optional(),
+            notes: z.string().max(1000).nullable().optional(),
+            occurred_at: z.string().datetime().optional(),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: 'Transaction updated',
+      content: { 'application/json': { schema: z.object({ data: TransactionSchema }) } },
+    },
+    404: ErrorResponses[404],
+  },
+});
+
+transactionRoutes.openapi(updateRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const { id } = c.req.valid('param');
+  const body = c.req.valid('json');
+
+  const updated = await withUserContext(db, userId, async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .limit(1);
+
+    if (!existing) return null;
+
+    const occurredAt = body.occurred_at ? new Date(body.occurred_at) : undefined;
+    const [row] = await tx
+      .update(transactions)
+      .set({
+        ...(body.amount_cents !== undefined ? { amountCents: body.amount_cents } : {}),
+        ...(body.description !== undefined
+          ? {
+              description: body.description.trim(),
+              normalizedDescription: normalizeDescription(body.description),
+            }
+          : {}),
+        ...(body.merchant_name !== undefined ? { merchantName: body.merchant_name } : {}),
+        ...(body.notes !== undefined ? { notes: body.notes } : {}),
+        ...(occurredAt
+          ? { occurredAt, occurredOn: occurredAt.toISOString().slice(0, 10) }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(transactions.id, id))
+      .returning();
+
+    if (body.amount_cents !== undefined && body.amount_cents !== existing.amountCents) {
+      const oldDelta = getSignedDelta(existing.type, existing.amountCents, existing.transferDirection);
+      const newDelta = getSignedDelta(existing.type, body.amount_cents, existing.transferDirection);
+      const diff = newDelta - oldDelta;
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${diff}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(accounts.id, existing.accountId));
+    }
+
+    return row ?? null;
+  });
+
+  if (!updated) throw notFound('Transaction not found.');
+  return c.json({ data: serializeTransaction(updated) }, 200);
+});
+
+// DELETE /transactions/:id (soft-delete reconciling balance)
+const deleteRoute = createRoute({
+  method: 'delete',
+  path: '/{id}',
+  tags: ['Transactions'],
+  summary: 'Soft-delete a transaction (and counterpart if transfer) reconciling account balance',
+  security: [{ bearerAuth: [] }],
+  request: { params: z.object({ id: UuidSchema }) },
+  responses: {
+    204: { description: 'Transaction soft-deleted' },
+    404: ErrorResponses[404],
+  },
+});
+
+transactionRoutes.openapi(deleteRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const { id } = c.req.valid('param');
+
+  const deleted = await withUserContext(db, userId, async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .limit(1);
+
+    if (!existing) return false;
+
+    const toDelete = [existing];
+    if (existing.type === 'transfer' && existing.counterpartTransactionId) {
+      const [counterpart] = await tx
+        .select()
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.id, existing.counterpartTransactionId),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (counterpart) toDelete.push(counterpart);
+    }
+
+    const now = new Date();
+    for (const item of toDelete) {
+      await tx
+        .update(transactions)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(eq(transactions.id, item.id));
+
+      const signedDelta = getSignedDelta(item.type, item.amountCents, item.transferDirection);
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${signedDelta}`,
+          updatedAt: now,
+        })
+        .where(eq(accounts.id, item.accountId));
+    }
+
+    return true;
+  });
+
+  if (!deleted) throw notFound('Transaction not found.');
+  return c.body(null, 204);
+});
+
+// PATCH /transactions/:id/category (recategorize + AI feedback loop + embedding job)
+const recategorizeRoute = createRoute({
+  method: 'patch',
+  path: '/{id}/category',
+  tags: ['Transactions', 'AI'],
+  summary: 'Recategorize transaction, record AI feedback, enqueue embedding job, and return suggested_rule',
+  security: [{ bearerAuth: [] }],
+  request: {
+    params: z.object({ id: UuidSchema }),
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            category_id: UuidSchema,
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: 'Transaction recategorized',
+      content: {
+        'application/json': {
+          schema: z.object({
+            transaction: TransactionSchema,
+            suggested_rule: SuggestedRuleSchema.nullable(),
+          }),
+        },
+      },
+    },
+    404: ErrorResponses[404],
+    422: ErrorResponses[422],
+  },
+});
+
+transactionRoutes.openapi(recategorizeRoute, async (c) => {
+  const userId = c.get('userId');
+  const db = c.get('db');
+  const { id } = c.req.valid('param');
+  const { category_id } = c.req.valid('json');
+
+  const result = await withUserContext(db, userId, async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .limit(1);
+
+    if (!existing) return null;
+
+    if (existing.type === 'transfer') {
+      throw unprocessable('Transfer transactions cannot be categorized.', [
+        { field: 'category_id', message: 'Transfers cannot have a category' },
+      ]);
+    }
+
+    const [cat] = await tx
+      .select({ id: categories.id })
+      .from(categories)
+      .where(
+        and(eq(categories.id, category_id), eq(categories.userId, userId), isNull(categories.deletedAt)),
+      )
+      .limit(1);
+
+    if (!cat) {
+      throw unprocessable('Category not found.', [
+        { field: 'category_id', message: 'Category does not exist' },
+      ]);
+    }
+
+    const [updatedTx] = await tx
+      .update(transactions)
+      .set({
+        categoryId: category_id,
+        categorizationSource: 'user',
+        confidenceScore: '1.000',
+        needsReview: false,
+        updatedAt: new Date(),
+      })
+      .where(eq(transactions.id, id))
+      .returning();
+
+    const feedback = await recordCategorizationFeedback(tx, {
+      userId,
+      transactionId: existing.id,
+      description: existing.description,
+      merchantName: existing.merchantName,
+      previousCategoryId: existing.categoryId,
+      correctedCategoryId: category_id,
+      action: existing.categoryId === category_id ? 'confirmed' : 'recategorized',
+    });
+
+    return {
+      transaction: updatedTx!,
+      feedbackId: feedback.feedbackId,
+      suggestedRule: feedback.suggestedRule,
+      embeddingText: existing.merchantName
+        ? `${existing.merchantName} ${existing.description}`
+        : existing.description,
+    };
+  });
+
+  if (!result) throw notFound('Transaction not found.');
+
+  await enqueueEmbeddingJob({
+    userId,
+    feedbackEventId: result.feedbackId,
+    text: result.embeddingText,
+  });
+
+  return c.json(
+    {
+      transaction: serializeTransaction(result.transaction),
+      suggested_rule: result.suggestedRule
+        ? {
+            name: result.suggestedRule.name,
+            match_field: result.suggestedRule.matchField,
+            match_operator: result.suggestedRule.matchOperator,
+            match_value: result.suggestedRule.matchValue,
+            category_id: result.suggestedRule.categoryId,
+            occurrences: result.suggestedRule.occurrences,
+          }
+        : null,
+    },
+    200,
+  );
+});
+
+export { transactionRoutes };

@@ -1,0 +1,42 @@
+# Fly.io configuration for fin4ncy-web (SvelteKit PWA — @sveltejs/adapter-node)
+# Deploy from monorepo root: flyctl deploy --config apps/web/fly.toml --remote-only
+
+app = "fin4ncy-web"
+primary_region = "gru"
+kill_signal = "SIGTERM"
+kill_timeout = 10
+
+[build]
+  dockerfile = "apps/web/Dockerfile"
+  [build.args]
+    PUBLIC_API_BASE_URL = "https://api.fin4ncy.app/api/v1"
+    VITE_API_BASE_URL = "https://api.fin4ncy.app/api/v1"
+
+[env]
+  NODE_ENV = "production"
+  HOST = "::"
+  PORT = "3000"
+  ORIGIN = "https://app.fin4ncy.app"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 250
+    soft_limit = 200
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

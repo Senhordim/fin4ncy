@@ -1,0 +1,63 @@
+# Fly.io configuration for fin4ncy-api (Process Groups: api + worker)
+# Deploy from monorepo root: flyctl deploy --config apps/api/fly.toml --remote-only
+
+app = "fin4ncy-api"
+primary_region = "gru"
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[build]
+  dockerfile = "apps/api/Dockerfile"
+
+[deploy]
+  release_command = "node dist/infra/db/migrate.js"
+  strategy = "rolling"
+
+[env]
+  NODE_ENV = "production"
+  HOST = "::"
+  PORT = "8080"
+  LOG_LEVEL = "info"
+  REDIS_HOST = "fin4ncy-redis.internal"
+  REDIS_PORT = "6379"
+  # Set DATABASE_SSL = "false" only when using Unmanaged Fly PG over 6PN
+  DATABASE_SSL = "true"
+
+[processes]
+  api = "node dist/server.js"
+  worker = "node dist/infra/queue/worker.js"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["api"]
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 200
+    soft_limit = 160
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "15s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health/ready"
+
+[metrics]
+  port = 9091
+  path = "/metrics"
+  processes = ["api", "worker"]
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+  processes = ["api"]
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+  processes = ["worker"]

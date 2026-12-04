@@ -1,0 +1,102 @@
+name: Deploy to Fly.io
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+
+concurrency:
+  group: deploy-flyio-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Pre-deploy Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  deploy-staging:
+    name: Deploy Staging (gru)
+    needs: verify
+    if: github.event_name == 'push' || inputs.environment == 'staging'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy fin4ncy-api-stg (API + Worker + Migrations)
+        run: |
+          flyctl deploy \
+            --app fin4ncy-api-stg \
+            --config apps/api/fly.toml \
+            --remote-only \
+            --wait-timeout 300
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_STAGING }}
+
+      - name: Smoke Test API Staging (/health/ready)
+        run: curl -fsS --retry 5 --retry-delay 5 https://api-stg.fin4ncy.app/health/ready
+
+      - name: Deploy fin4ncy-web-stg (SvelteKit PWA)
+        run: |
+          flyctl deploy \
+            --app fin4ncy-web-stg \
+            --config apps/web/fly.toml \
+            --build-arg PUBLIC_API_BASE_URL=https://api-stg.fin4ncy.app/api/v1 \
+            --build-arg VITE_API_BASE_URL=https://api-stg.fin4ncy.app/api/v1 \
+            --remote-only \
+            --wait-timeout 300
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_STAGING }}
+
+  deploy-production:
+    name: Deploy Production (gru)
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'production'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy fin4ncy-api (API + Worker + Migrations)
+        run: |
+          flyctl deploy \
+            --config apps/api/fly.toml \
+            --remote-only \
+            --wait-timeout 300
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_PROD }}
+
+      - name: Smoke Test API Production (/health/ready)
+        run: curl -fsS --retry 5 --retry-delay 5 https://api.fin4ncy.app/health/ready
+
+      - name: Deploy fin4ncy-web (SvelteKit PWA)
+        run: |
+          flyctl deploy \
+            --config apps/web/fly.toml \
+            --remote-only \
+            --wait-timeout 300
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_PROD }}

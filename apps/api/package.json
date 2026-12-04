@@ -1,0 +1,34 @@
+{
+  "name": "@fin4ncy/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "dev:worker": "tsx watch src/worker/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js",
+    "start:worker": "node dist/infra/queue/worker.js",
+    "db:migrate": "tsx src/infra/db/migrate.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fin4ncy/db": "workspace:*",
+    "@fin4ncy/shared": "workspace:*",
+    "@hono/node-server": "^1.13.8",
+    "@hono/zod-openapi": "^0.18.4",
+    "bullmq": "^5.34.8",
+    "drizzle-orm": "^0.39.3",
+    "hono": "^4.6.20",
+    "ioredis": "^5.4.2",
+    "jose": "^5.9.6",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

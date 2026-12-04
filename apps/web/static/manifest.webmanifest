@@ -1,0 +1,33 @@
+{
+  "name": "fin4ncy — Finanças Pessoais IA-First",
+  "short_name": "fin4ncy",
+  "description": "Sistema financeiro pessoal IA-first e Mobile-first com categorização inteligente.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f172a",
+  "theme_color": "#4f46e5",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Novo lançamento",
+      "short_name": "Novo",
+      "description": "Abrir Quick-Add de despesa ou receita",
+      "url": "/?quickAdd=1"
+    },
+    {
+      "name": "Extrato",
+      "short_name": "Extrato",
+      "description": "Consultar e categorizar transações",
+      "url": "/transactions"
+    }
+  ]
+}
