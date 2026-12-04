@@ -2,11 +2,18 @@ import { createMiddleware } from 'hono/factory';
 import { getAllowedOrigins, getEnv } from '../config/env.js';
 import { forbidden, unauthorized } from '../lib/errors.js';
 import { verifyAccessToken } from '../lib/jwt.js';
+import { rateLimit } from './rate-limit.js';
 import type { AppEnv } from '../types.js';
 
 export const REFRESH_COOKIE_NAME = 'fin4ncy_refresh';
 export const CSRF_HEADER_NAME = 'X-Requested-With';
 export const CSRF_HEADER_VALUE = 'fin4ncy-web';
+
+const authenticatedUserRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 120,
+  keyPrefix: 'api',
+});
 
 export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
   const authHeader = c.req.header('Authorization');
@@ -27,7 +34,8 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
     throw unauthorized('Invalid or expired access token', 'INVALID_TOKEN');
   }
 
-  await next();
+  // Item 13: Apply per-userId rate limit AFTER authentication populates userId
+  await authenticatedUserRateLimit(c, next);
 });
 
 export const requireCsrfHeader = createMiddleware<AppEnv>(async (c, next) => {

@@ -8,10 +8,13 @@ import {
   isNull,
   sql,
   transactions,
+  users,
   withUserContext,
 } from '@fin4ncy/db';
 import {
   createProblemDetails,
+  DEFAULT_TIMEZONE,
+  formatDateInTimezone,
   generateUuidV7,
   normalizeDescription,
   type TransactionDraft,
@@ -211,14 +214,36 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
   });
 
   if (shouldProcessInline) {
-    // Item 22 + A.1: Run external OCR extraction OUTSIDE db.transaction, DB reads use short RLS transactions via runDb
-    const drafts = await extractReceiptDraft(db, {
-      userId,
-      bytes,
-      mimeType: file.type || 'image/jpeg',
-      qrCodeText,
-      runDb: (fn) => withUserContext(db, userId, fn),
-    });
+    // Item 22 + A.1 + Item 20: Run external OCR extraction OUTSIDE db.transaction; mark failed on error
+    let drafts: TransactionDraft[];
+    try {
+      drafts = await extractReceiptDraft(db, {
+        userId,
+        bytes,
+        mimeType: file.type || 'image/jpeg',
+        qrCodeText,
+        runDb: (fn) => withUserContext(db, userId, fn),
+      });
+    } catch (err) {
+      const errorMessage =
+        err instanceof Error ? err.message.slice(0, 500) : 'Receipt OCR extraction failed';
+      await withUserContext(db, userId, async (tx) => {
+        await tx
+          .update(importJobs)
+          .set({
+            status: 'failed',
+            errorMessage,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(importJobs.id, importJobId), eq(importJobs.userId, userId)));
+      });
+      throw new ApiError({
+        status: 502,
+        code: 'RECEIPT_OCR_FAILED',
+        title: 'Receipt OCR Failed',
+        detail: errorMessage,
+      });
+    }
 
     // Short transaction 2: persist extracted drafts
     job = await withUserContext(db, userId, async (tx) => {
@@ -357,9 +382,23 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       ]);
     }
 
+    const [userRow] = await tx
+      .select({ timezone: users.timezone })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    const userTimezone = userRow?.timezone || DEFAULT_TIMEZONE;
+
     let fallbackAccountId: string | null = body.account_id ?? null;
     if (fallbackAccountId) {
-      await assertOwnedAccount(tx, userId, fallbackAccountId);
+      const acc = await assertOwnedAccount(tx, userId, fallbackAccountId);
+      if (acc.isArchived) {
+        throw unprocessable(
+          'Cannot import transactions into an archived account.',
+          [{ field: 'account_id', message: 'Account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
     } else {
       const [firstAcc] = await tx
         .select({ id: accounts.id })
@@ -383,7 +422,23 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
           { field: 'account_id', message: 'No active account found' },
         ]);
       }
-      await assertOwnedAccount(tx, userId, accountId);
+      const targetAccount = await assertOwnedAccount(tx, userId, accountId);
+      if (targetAccount.isArchived) {
+        throw unprocessable(
+          'Cannot import transactions into an archived account.',
+          [{ field: 'account_id', message: 'Account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+
+      const accountCurrency = targetAccount.currency.trim();
+      if (draft.currency && draft.currency.trim() !== accountCurrency) {
+        throw unprocessable(
+          `Draft currency (${draft.currency}) must match account currency (${accountCurrency}).`,
+          [{ field: 'drafts', message: `Expected currency "${accountCurrency}"` }],
+          'CURRENCY_MISMATCH',
+        );
+      }
 
       if (!Number.isSafeInteger(draft.amount_cents) || draft.amount_cents <= 0) {
         throw unprocessable('Each draft must have a positive integer amount_cents.', [
@@ -392,7 +447,7 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       }
 
       const occurredAt = new Date(draft.occurred_at);
-      const occurredOn = occurredAt.toISOString().slice(0, 10);
+      const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
       const txType = draft.type === 'transfer' ? 'expense' : draft.type;
 
       if (draft.category_id) {
@@ -408,7 +463,7 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
           categoryId: draft.category_id ?? null,
           type: txType,
           amountCents: draft.amount_cents,
-          currency: draft.currency || 'BRL',
+          currency: accountCurrency,
           occurredAt,
           occurredOn,
           description: draft.description,

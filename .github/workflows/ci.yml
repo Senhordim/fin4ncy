@@ -14,6 +14,22 @@ jobs:
   check:
     name: Typecheck, Build & Test
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: fin4ncy
+          POSTGRES_PASSWORD: fin4ncy
+          POSTGRES_DB: fin4ncy
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fin4ncy -d fin4ncy"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,10 +52,25 @@ jobs:
       - name: Build workspaces
         run: pnpm build
 
-      - name: Unit tests
-        run: pnpm test
+      - name: Run database migrations and configure fin4ncy_app role
+        run: |
+          pnpm db:migrate
+          psql "$DATABASE_MIGRATION_URL" -v ON_ERROR_STOP=1 -c "ALTER ROLE fin4ncy_app WITH PASSWORD 'fin4ncy_app';"
+        env:
+          DATABASE_MIGRATION_URL: postgres://fin4ncy:fin4ncy@localhost:5432/fin4ncy
+          DATABASE_SSL: "false"
 
-      - name: AI Evals Gate (deterministic / mock mode)
+      - name: Unit & Integration tests
+        run: pnpm test
+        env:
+          DATABASE_URL: postgres://fin4ncy:fin4ncy@localhost:5432/fin4ncy
+          DATABASE_APP_URL: postgres://fin4ncy_app:fin4ncy_app@localhost:5432/fin4ncy
+          DATABASE_SSL: "false"
+
+      - name: AI Evals Gate (deterministic / mock mode + Postgres RLS)
         run: pnpm --filter @fin4ncy/api test:evals
         env:
           AI_MOCK_MODE: "true"
+          DATABASE_URL: postgres://fin4ncy:fin4ncy@localhost:5432/fin4ncy
+          DATABASE_APP_URL: postgres://fin4ncy_app:fin4ncy_app@localhost:5432/fin4ncy
+          DATABASE_SSL: "false"

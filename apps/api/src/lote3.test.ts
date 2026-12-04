@@ -243,6 +243,9 @@ describe('Lote 3 — Correção financeira (apps/api)', () => {
 
       if (!reachable) {
         await dbConn.close().catch(() => undefined);
+        if (process.env.CI === 'true') {
+          throw new Error('PostgreSQL is required in CI for /analytics/cashflow integration test');
+        }
         return;
       }
 

@@ -10,15 +10,17 @@ import {
   lte,
   sql,
   transactions,
+  users,
   withUserContext,
   type DbExecutor,
 } from '@fin4ncy/db';
 import {
+  DEFAULT_TIMEZONE,
   formatDateInTimezone,
   generateUuidV7,
   normalizeMonthToPeriodStart,
 } from '@fin4ncy/shared';
-import { notFound } from '../lib/errors.js';
+import { notFound, unprocessable } from '../lib/errors.js';
 import { assertOwnedCategory } from '../lib/ownership.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createRouter } from '../types.js';
@@ -51,10 +53,23 @@ const BudgetSchema = z
   })
   .openapi('Budget');
 
-function getMonthRange(monthOrPeriodStart?: string): { start: string; end: string } {
-  const start = monthOrPeriodStart
-    ? normalizeMonthToPeriodStart(monthOrPeriodStart)
-    : `${formatDateInTimezone(new Date()).slice(0, 7)}-01`;
+function getMonthRange(
+  monthOrPeriodStart?: string,
+  timeZone: string = DEFAULT_TIMEZONE,
+): { start: string; end: string } {
+  let start: string;
+  if (monthOrPeriodStart) {
+    try {
+      start = normalizeMonthToPeriodStart(monthOrPeriodStart);
+    } catch {
+      throw unprocessable(
+        `Invalid calendar date or month "${monthOrPeriodStart}".`,
+        [{ field: 'period_start', message: 'Must be a valid YYYY-MM or YYYY-MM-DD calendar date' }],
+      );
+    }
+  } else {
+    start = `${formatDateInTimezone(new Date(), timeZone).slice(0, 7)}-01`;
+  }
   const [yearStr, monthStr] = start.split('-');
   const year = Number(yearStr);
   const month = Number(monthStr);
@@ -180,9 +195,19 @@ budgetRoutes.openapi(listRoute, async (c) => {
   const userId = c.get('userId');
   const db = c.get('db');
   const { month } = c.req.valid('query');
-  const { start, end } = getMonthRange(month);
 
   const items = await withUserContext(db, userId, async (tx) => {
+    let timeZone: string = DEFAULT_TIMEZONE;
+    if (!month) {
+      const [userRow] = await tx
+        .select({ timezone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      timeZone = userRow?.timezone || DEFAULT_TIMEZONE;
+    }
+    const { start, end } = getMonthRange(month, timeZone);
+
     const budgetRows = await tx
       .select()
       .from(budgets)
@@ -245,9 +270,23 @@ budgetRoutes.openapi(createBudgetRoute, async (c) => {
   const userId = c.get('userId');
   const db = c.get('db');
   const body = c.req.valid('json');
-  const { start, end } = getMonthRange(body.period_start);
+  // Validate explicit period_start before hitting DB so invalid dates (e.g. 2026-02-30) return 422
+  if (body.period_start) {
+    getMonthRange(body.period_start);
+  }
 
   const result = await withUserContext(db, userId, async (tx) => {
+    let timeZone: string = DEFAULT_TIMEZONE;
+    if (!body.period_start) {
+      const [userRow] = await tx
+        .select({ timezone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      timeZone = userRow?.timezone || DEFAULT_TIMEZONE;
+    }
+    const { start, end } = getMonthRange(body.period_start, timeZone);
+
     if (body.category_id) {
       await assertOwnedCategory(tx, userId, body.category_id, 'expense');
     }

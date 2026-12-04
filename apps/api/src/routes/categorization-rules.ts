@@ -348,9 +348,32 @@ ruleRoutes.openapi(updateRuleRoute, async (c) => {
   }
 
   const updated = await withUserContext(db, userId, async (tx) => {
+    const [existing] = await tx
+      .select({
+        id: categorizationRules.id,
+        transactionType: categorizationRules.transactionType,
+      })
+      .from(categorizationRules)
+      .where(
+        and(
+          eq(categorizationRules.id, id),
+          eq(categorizationRules.userId, userId),
+          isNull(categorizationRules.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!existing) return null;
+
     if (body.category_id) {
-      await assertOwnedCategory(tx, userId, body.category_id);
+      await assertOwnedCategory(
+        tx,
+        userId,
+        body.category_id,
+        existing.transactionType ?? undefined,
+      );
     }
+
     const [row] = await tx
       .update(categorizationRules)
       .set({

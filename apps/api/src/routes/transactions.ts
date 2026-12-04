@@ -27,7 +27,7 @@ import {
   normalizeDescription,
 } from '@fin4ncy/shared';
 import { decodeTransactionCursor, encodeTransactionCursor } from '../lib/cursor.js';
-import { ApiError, notFound, unprocessable } from '../lib/errors.js';
+import { ApiError, conflict, notFound, unprocessable } from '../lib/errors.js';
 import {
   assertOwnedAccount,
   assertOwnedCategory,
@@ -409,21 +409,21 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         .where(eq(transactions.id, pair.outTxId))
         .returning();
 
-      await tx
-        .update(accounts)
-        .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${pair.outSignedDelta}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(accounts.id, sourceAccount.id));
+      // Deadlock prevention: always update account balances in deterministic sorted account ID order
+      const balanceUpdates = [
+        { accountId: sourceAccount.id, delta: pair.outSignedDelta },
+        { accountId: destAccount.id, delta: pair.inSignedDelta },
+      ].sort((a, b) => a.accountId.localeCompare(b.accountId));
 
-      await tx
-        .update(accounts)
-        .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${pair.inSignedDelta}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(accounts.id, destAccount.id));
+      for (const upd of balanceUpdates) {
+        await tx
+          .update(accounts)
+          .set({
+            cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${upd.delta}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(accounts.id, upd.accountId), eq(accounts.userId, userId)));
+      }
 
       return linkedOut ?? outTx!;
     }
@@ -951,7 +951,13 @@ transactionRoutes.openapi(updateRoute, async (c) => {
     if (!existing) return null;
 
     let counterpart: typeof transactions.$inferSelect | null = null;
-    if (existing.type === 'transfer' && existing.counterpartTransactionId) {
+    if (existing.type === 'transfer') {
+      if (!existing.counterpartTransactionId) {
+        throw conflict(
+          'Transfer counterpart transaction is missing or deleted.',
+          'TRANSFER_PAIR_BROKEN',
+        );
+      }
       const [foundCounterpart] = await tx
         .select()
         .from(transactions)
@@ -964,7 +970,13 @@ transactionRoutes.openapi(updateRoute, async (c) => {
         )
         .for('update')
         .limit(1);
-      counterpart = foundCounterpart ?? null;
+      if (!foundCounterpart) {
+        throw conflict(
+          'Transfer counterpart transaction is missing or deleted.',
+          'TRANSFER_PAIR_BROKEN',
+        );
+      }
+      counterpart = foundCounterpart;
     }
 
     let occurredAt: Date | undefined;
@@ -1001,17 +1013,11 @@ transactionRoutes.openapi(updateRoute, async (c) => {
 
     if (!row) return null;
 
+    const accountDiffs: Array<{ accountId: string; diff: number }> = [];
     if (body.amount_cents !== undefined && body.amount_cents !== existing.amountCents) {
       const oldDelta = getSignedDelta(existing.type, existing.amountCents, existing.transferDirection);
       const newDelta = getSignedDelta(existing.type, body.amount_cents, existing.transferDirection);
-      const diff = newDelta - oldDelta;
-      await tx
-        .update(accounts)
-        .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${diff}`,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(accounts.id, existing.accountId), eq(accounts.userId, userId)));
+      accountDiffs.push({ accountId: existing.accountId, diff: newDelta - oldDelta });
     }
 
     if (counterpart) {
@@ -1038,15 +1044,20 @@ transactionRoutes.openapi(updateRoute, async (c) => {
           body.amount_cents,
           counterpart.transferDirection,
         );
-        const cpDiff = newCpDelta - oldCpDelta;
-        await tx
-          .update(accounts)
-          .set({
-            cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${cpDiff}`,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(accounts.id, counterpart.accountId), eq(accounts.userId, userId)));
+        accountDiffs.push({ accountId: counterpart.accountId, diff: newCpDelta - oldCpDelta });
       }
+    }
+
+    // Deadlock prevention: update account balances in deterministic sorted account ID order
+    accountDiffs.sort((a, b) => a.accountId.localeCompare(b.accountId));
+    for (const item of accountDiffs) {
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${item.diff}`,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(accounts.id, item.accountId), eq(accounts.userId, userId)));
     }
 
     return row;
@@ -1104,6 +1115,10 @@ transactionRoutes.openapi(deleteRoute, async (c) => {
 
     const now = new Date();
     let deletedCount = 0;
+    const balanceReversals: Array<{ accountId: string; signedDelta: number }> = [];
+
+    // Deadlock prevention: sort transaction legs deterministically before updating
+    toDelete.sort((a, b) => a.id.localeCompare(b.id));
     for (const item of toDelete) {
       const updatedRows = await tx
         .update(transactions)
@@ -1119,15 +1134,23 @@ transactionRoutes.openapi(deleteRoute, async (c) => {
 
       if (updatedRows.length > 0) {
         deletedCount += 1;
-        const signedDelta = getSignedDelta(item.type, item.amountCents, item.transferDirection);
-        await tx
-          .update(accounts)
-          .set({
-            cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${signedDelta}`,
-            updatedAt: now,
-          })
-          .where(and(eq(accounts.id, item.accountId), eq(accounts.userId, userId)));
+        balanceReversals.push({
+          accountId: item.accountId,
+          signedDelta: getSignedDelta(item.type, item.amountCents, item.transferDirection),
+        });
       }
+    }
+
+    // Deadlock prevention: update account balances in deterministic sorted account ID order
+    balanceReversals.sort((a, b) => a.accountId.localeCompare(b.accountId));
+    for (const rev of balanceReversals) {
+      await tx
+        .update(accounts)
+        .set({
+          cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${rev.signedDelta}`,
+          updatedAt: now,
+        })
+        .where(and(eq(accounts.id, rev.accountId), eq(accounts.userId, userId)));
     }
 
     return deletedCount > 0;
