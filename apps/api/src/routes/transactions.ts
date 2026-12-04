@@ -24,9 +24,14 @@ import {
 } from '@fin4ncy/shared';
 import { decodeTransactionCursor, encodeTransactionCursor } from '../lib/cursor.js';
 import { notFound, unprocessable } from '../lib/errors.js';
+import {
+  assertOwnedAccount,
+  assertOwnedCategory,
+  assertOwnedTags,
+} from '../lib/ownership.js';
 import { buildTransferPair, getSignedDelta } from '../lib/transfers.js';
 import { requireAuth } from '../middleware/auth.js';
-import { idempotencyMiddleware } from '../middleware/idempotency.js';
+import { requireIdempotencyMiddleware } from '../middleware/idempotency.js';
 import {
   categorizeTransaction,
   parseTransactionText,
@@ -231,7 +236,7 @@ const createTransactionRoute = createRoute({
   tags: ['Transactions'],
   summary: 'Create a transaction or atomic transfer pair with auto-categorization',
   security: [{ bearerAuth: [] }],
-  middleware: [idempotencyMiddleware] as const,
+  middleware: [requireIdempotencyMiddleware] as const,
   request: {
     body: {
       required: true,
@@ -274,19 +279,10 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
   const occurredOn = occurredAt.toISOString().slice(0, 10);
   const normalizedDesc = normalizeDescription(body.description);
   const currency = body.currency ?? 'BRL';
+  const idempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
   const created = await withUserContext(db, userId, async (tx) => {
-    const [sourceAccount] = await tx
-      .select()
-      .from(accounts)
-      .where(and(eq(accounts.id, body.account_id), eq(accounts.userId, userId), isNull(accounts.deletedAt)))
-      .limit(1);
-
-    if (!sourceAccount) {
-      throw unprocessable('Source account not found.', [
-        { field: 'account_id', message: 'Account does not exist' },
-      ]);
-    }
+    const sourceAccount = await assertOwnedAccount(tx, userId, body.account_id);
 
     // Handle atomic transfer pair (out + in)
     if (body.type === 'transfer') {
@@ -391,6 +387,13 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
 
     // Standard expense / income transaction
     let categoryId: string | null = body.category_id ?? null;
+    if (categoryId) {
+      await assertOwnedCategory(tx, userId, categoryId, body.type);
+    }
+    const ownedTagIds =
+      body.tag_ids && body.tag_ids.length > 0
+        ? await assertOwnedTags(tx, userId, body.tag_ids)
+        : [];
     let categorizationSource: 'user' | 'rule' | 'ai_semantic' | 'ai_llm' | 'uncategorized' =
       categoryId ? 'user' : 'uncategorized';
     let confidenceScore: string | null = categoryId ? '1.000' : null;
@@ -448,15 +451,16 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         confidenceScore,
         aiRationale,
         needsReview,
+        idempotencyKey,
       })
       .returning();
 
     if (!inserted) throw new Error('Failed to insert transaction');
 
-    if (body.tag_ids && body.tag_ids.length > 0) {
+    if (ownedTagIds.length > 0) {
       await tx
         .insert(transactionTags)
-        .values(body.tag_ids.map((tagId) => ({ transactionId: txId, tagId, userId })))
+        .values(ownedTagIds.map((tagId) => ({ transactionId: txId, tagId, userId })))
         .onConflictDoNothing();
     }
 
@@ -467,7 +471,7 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
         updatedAt: new Date(),
       })
-      .where(eq(accounts.id, sourceAccount.id));
+      .where(and(eq(accounts.id, sourceAccount.id), eq(accounts.userId, userId)));
 
     return inserted;
   });
@@ -596,7 +600,7 @@ const quickTransactionRoute = createRoute({
   tags: ['Transactions', 'AI'],
   summary: 'Quick-add transaction from natural language text (creates if confident, otherwise returns draft)',
   security: [{ bearerAuth: [] }],
-  middleware: [idempotencyMiddleware] as const,
+  middleware: [requireIdempotencyMiddleware] as const,
   request: {
     body: {
       required: true,
@@ -704,6 +708,11 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
       const occurredAt = new Date(draft.occurred_at);
       const occurredOn = occurredAt.toISOString().slice(0, 10);
       const txId = generateUuidV7();
+      const quickIdempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
+
+      if (draft.category_id) {
+        await assertOwnedCategory(tx, userId, draft.category_id, draft.type);
+      }
 
       const [inserted] = await tx
         .insert(transactions)
@@ -728,6 +737,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
               : draft.overall_confidence.toFixed(3),
           aiRationale: draft.rationale ?? null,
           needsReview: false,
+          idempotencyKey: quickIdempotencyKey,
         })
         .returning();
 
@@ -740,7 +750,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
           cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
           updatedAt: new Date(),
         })
-        .where(eq(accounts.id, targetAccountId));
+        .where(and(eq(accounts.id, targetAccountId), eq(accounts.userId, userId)));
 
       return { status: 'created' as const, transaction: inserted, draft };
     }
@@ -1018,19 +1028,7 @@ transactionRoutes.openapi(recategorizeRoute, async (c) => {
       ]);
     }
 
-    const [cat] = await tx
-      .select({ id: categories.id })
-      .from(categories)
-      .where(
-        and(eq(categories.id, category_id), eq(categories.userId, userId), isNull(categories.deletedAt)),
-      )
-      .limit(1);
-
-    if (!cat) {
-      throw unprocessable('Category not found.', [
-        { field: 'category_id', message: 'Category does not exist' },
-      ]);
-    }
+    await assertOwnedCategory(tx, userId, category_id, existing.type);
 
     const [updatedTx] = await tx
       .update(transactions)

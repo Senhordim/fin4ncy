@@ -15,6 +15,7 @@ import {
 } from '@fin4ncy/db';
 import { generateUuidV7 } from '@fin4ncy/shared';
 import { notFound } from '../lib/errors.js';
+import { assertOwnedCategory } from '../lib/ownership.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createRouter } from '../types.js';
 import {
@@ -199,6 +200,9 @@ budgetRoutes.openapi(createBudgetRoute, async (c) => {
   const periodStart = body.period_start ?? getMonthRange().start;
 
   const created = await withUserContext(db, userId, async (tx) => {
+    if (body.category_id) {
+      await assertOwnedCategory(tx, userId, body.category_id, 'expense');
+    }
     const [row] = await tx
       .insert(budgets)
       .values({

@@ -46,11 +46,32 @@ describe('Phase 2 REST API & SSE endpoints', () => {
       email: 'alice@fin4ncy.app',
     });
 
-    const res = await app.request('/api/v1/transactions/quick', {
+    const fakeTx = {
+      execute: vi.fn().mockResolvedValue([]),
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnThis(),
+        onConflictDoNothing: vi.fn().mockReturnThis(),
+        returning: vi.fn().mockResolvedValue([{ id: generateUuidV7() }]),
+      }),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue([]),
+      }),
+      delete: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([]),
+      }),
+    };
+    const fakeDb = {
+      transaction: vi.fn(async (fn: (tx: typeof fakeTx) => Promise<unknown>) => fn(fakeTx)),
+    } as unknown as DbClient;
+
+    const quickApp = createApp({ db: fakeDb });
+    const res = await quickApp.request('/api/v1/transactions/quick', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
+        'Idempotency-Key': generateUuidV7(),
       },
       body: JSON.stringify({ text: '' }),
     });

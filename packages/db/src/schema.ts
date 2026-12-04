@@ -518,6 +518,8 @@ export const aiFeedbackEvents = pgTable(
 // ---------------------------------------------------------------------------
 // 10. idempotency_keys (REST API Idempotency-Key response replay & conflict check)
 // ---------------------------------------------------------------------------
+export type IdempotencyKeyStatus = 'in_progress' | 'completed';
+
 export const idempotencyKeys = pgTable(
   'idempotency_keys',
   {
@@ -529,8 +531,9 @@ export const idempotencyKeys = pgTable(
     method: varchar('method', { length: 10 }).notNull(),
     path: varchar('path', { length: 255 }).notNull(),
     requestHash: char('request_hash', { length: 64 }).notNull(), // SHA-256 hex of request body
-    statusCode: smallint('status_code').notNull(),
-    responseBody: jsonb('response_body').notNull(),
+    status: text('status').$type<IdempotencyKeyStatus>().notNull().default('completed'),
+    statusCode: smallint('status_code'),
+    responseBody: jsonb('response_body'),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -542,6 +545,7 @@ export const idempotencyKeys = pgTable(
       table.path,
     ),
     index('idx_idempotency_keys_expires_at').on(table.expiresAt),
+    check('chk_idempotency_keys_status', sql`${table.status} IN ('in_progress', 'completed')`),
   ],
 );
 

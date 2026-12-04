@@ -11,6 +11,11 @@ import {
 } from '@fin4ncy/db';
 import { generateUuidV7, type RuleMatchField, type RuleMatchOperator } from '@fin4ncy/shared';
 import { notFound, unprocessable } from '../lib/errors.js';
+import {
+  assertOwnedAccount,
+  assertOwnedCategory,
+  assertOwnedTags,
+} from '../lib/ownership.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createRouter } from '../types.js';
 import {
@@ -184,6 +189,13 @@ ruleRoutes.openapi(createRuleRoute, async (c) => {
   validateRegexIfNeeded(body.match_operator, body.match_value);
 
   const created = await withUserContext(db, userId, async (tx) => {
+    await assertOwnedCategory(tx, userId, body.category_id, body.transaction_type ?? undefined);
+    if (body.account_id) {
+      await assertOwnedAccount(tx, userId, body.account_id);
+    }
+    const ownedTagIds =
+      body.auto_tag_ids.length > 0 ? await assertOwnedTags(tx, userId, body.auto_tag_ids) : [];
+
     const [row] = await tx
       .insert(categorizationRules)
       .values({
@@ -198,7 +210,7 @@ ruleRoutes.openapi(createRuleRoute, async (c) => {
         minAmountCents: body.min_amount_cents ?? null,
         maxAmountCents: body.max_amount_cents ?? null,
         accountId: body.account_id ?? null,
-        autoTagIds: body.auto_tag_ids,
+        autoTagIds: ownedTagIds,
         priority: body.priority,
         isActive: body.is_active,
         createdBy: 'user',
@@ -336,6 +348,9 @@ ruleRoutes.openapi(updateRuleRoute, async (c) => {
   }
 
   const updated = await withUserContext(db, userId, async (tx) => {
+    if (body.category_id) {
+      await assertOwnedCategory(tx, userId, body.category_id);
+    }
     const [row] = await tx
       .update(categorizationRules)
       .set({

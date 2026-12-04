@@ -1,4 +1,5 @@
 import { createMiddleware } from 'hono/factory';
+import { getAllowedOrigins, getEnv } from '../config/env.js';
 import { forbidden, unauthorized } from '../lib/errors.js';
 import { verifyAccessToken } from '../lib/jwt.js';
 import type { AppEnv } from '../types.js';
@@ -37,5 +38,33 @@ export const requireCsrfHeader = createMiddleware<AppEnv>(async (c, next) => {
       'CSRF_HEADER_REQUIRED',
     );
   }
+  await next();
+});
+
+export const requireAllowedOrigin = createMiddleware<AppEnv>(async (c, next) => {
+  const env = getEnv();
+  const allowedOrigins = getAllowedOrigins(env);
+  const originHeader = c.req.header('Origin')?.trim();
+  const refererHeader = c.req.header('Referer')?.trim();
+
+  let requestOrigin: string | null = null;
+  if (originHeader) {
+    requestOrigin = originHeader;
+  } else if (refererHeader) {
+    try {
+      requestOrigin = new URL(refererHeader).origin;
+    } catch {
+      throw forbidden('Invalid Referer header.', 'ORIGIN_NOT_ALLOWED');
+    }
+  }
+
+  if (requestOrigin) {
+    if (!allowedOrigins.includes(requestOrigin)) {
+      throw forbidden('Request Origin/Referer is not allowed.', 'ORIGIN_NOT_ALLOWED');
+    }
+  } else if (env.NODE_ENV === 'production') {
+    throw forbidden('Origin or Referer header is required.', 'ORIGIN_NOT_ALLOWED');
+  }
+
   await next();
 });

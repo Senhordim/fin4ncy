@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { createDb, type DbClient } from '@fin4ncy/db';
+import { generateUuidV7 } from '@fin4ncy/shared';
 import { getAllowedOrigins, getEnv } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
 import { rateLimit } from './middleware/rate-limit.js';
@@ -46,9 +46,11 @@ export function createApp(options: CreateAppOptions = {}) {
     }),
   );
 
-  // Inject DB client & traceId on every request
+  // Inject DB client & sanitized traceId on every request
+  const REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
   app.use('*', async (c, next) => {
-    const traceId = c.req.header('x-request-id') ?? randomUUID();
+    const incomingId = c.req.header('x-request-id')?.trim();
+    const traceId = incomingId && REQUEST_ID_RE.test(incomingId) ? incomingId : generateUuidV7();
     c.set('db', db);
     c.set('traceId', traceId);
     c.header('X-Trace-Id', traceId);

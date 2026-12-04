@@ -20,6 +20,7 @@ import {
   uploadReceiptObject,
 } from '../infra/storage/tigris.js';
 import { ApiError, conflict, notFound, unprocessable } from '../lib/errors.js';
+import { assertOwnedAccount, assertOwnedCategory } from '../lib/ownership.js';
 import { getSignedDelta } from '../lib/transfers.js';
 import { requireAuth } from '../middleware/auth.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
@@ -309,11 +310,18 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       .select()
       .from(importJobs)
       .where(and(eq(importJobs.id, id), eq(importJobs.userId, userId)))
+      .for('update')
       .limit(1);
 
     if (!job) return null;
     if (job.status === 'confirmed') {
       throw conflict('Import job has already been confirmed.', 'IMPORT_ALREADY_CONFIRMED');
+    }
+    if (job.status !== 'ready_for_review') {
+      throw conflict(
+        `Import job is not ready for review (current status: ${job.status}).`,
+        'IMPORT_NOT_READY',
+      );
     }
 
     const draftsToCommit = body.drafts ?? job.extractedDrafts ?? [];
@@ -324,7 +332,9 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
     }
 
     let fallbackAccountId: string | null = body.account_id ?? null;
-    if (!fallbackAccountId) {
+    if (fallbackAccountId) {
+      await assertOwnedAccount(tx, userId, fallbackAccountId);
+    } else {
       const [firstAcc] = await tx
         .select({ id: accounts.id })
         .from(accounts)
@@ -347,6 +357,8 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
           { field: 'account_id', message: 'No active account found' },
         ]);
       }
+      await assertOwnedAccount(tx, userId, accountId);
+
       if (!Number.isSafeInteger(draft.amount_cents) || draft.amount_cents <= 0) {
         throw unprocessable('Each draft must have a positive integer amount_cents.', [
           { field: 'drafts', message: 'amount_cents must be > 0' },
@@ -356,6 +368,10 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
       const occurredAt = new Date(draft.occurred_at);
       const occurredOn = occurredAt.toISOString().slice(0, 10);
       const txType = draft.type === 'transfer' ? 'expense' : draft.type;
+
+      if (draft.category_id) {
+        await assertOwnedCategory(tx, userId, draft.category_id, txType);
+      }
 
       const [inserted] = await tx
         .insert(transactions)
@@ -392,7 +408,7 @@ importRoutes.openapi(confirmImportRoute, async (c) => {
             cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${signedDelta}`,
             updatedAt: new Date(),
           })
-          .where(eq(accounts.id, accountId));
+          .where(and(eq(accounts.id, accountId), eq(accounts.userId, userId)));
       }
     }
 
