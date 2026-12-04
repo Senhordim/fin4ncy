@@ -3,6 +3,7 @@
     AlertTriangle,
     ArrowDownRight,
     ArrowUpRight,
+    ChevronLeft,
     ChevronRight,
     Eye,
     EyeOff,
@@ -22,13 +23,31 @@
 </script>
 
 <div class="space-y-5">
-  <!-- Saudação & Mês -->
-  <div class="flex items-center justify-between gap-2">
+  <!-- Saudação & Seletor de Mês -->
+  <div class="flex flex-wrap items-center justify-between gap-2">
     <div>
-      <p class="text-xs font-medium uppercase tracking-wider text-muted-foreground capitalize">
-        {formatMonthLabel(app.selectedMonth)}
-      </p>
-      <h1 class="text-xl font-bold tracking-tight md:text-2xl">
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          onclick={() => void app.shiftSelectedMonth(-1)}
+          aria-label="Mês anterior"
+          class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition hover:bg-accent hover:text-foreground cursor-pointer"
+        >
+          <ChevronLeft class="h-4 w-4" />
+        </button>
+        <p class="min-w-[130px] text-center text-xs font-semibold uppercase tracking-wider text-muted-foreground capitalize">
+          {formatMonthLabel(app.selectedMonth)}
+        </p>
+        <button
+          type="button"
+          onclick={() => void app.shiftSelectedMonth(1)}
+          aria-label="Próximo mês"
+          class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition hover:bg-accent hover:text-foreground cursor-pointer"
+        >
+          <ChevronRight class="h-4 w-4" />
+        </button>
+      </div>
+      <h1 class="mt-1 text-xl font-bold tracking-tight md:text-2xl">
         Olá, {app.user?.name?.split(' ')[0] ?? 'fin4ncy'}
       </h1>
     </div>

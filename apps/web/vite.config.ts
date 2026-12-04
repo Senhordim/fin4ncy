@@ -1,9 +1,20 @@
+import { createRequire } from 'node:module';
 import tailwindcss from '@tailwindcss/vite';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { SvelteKitPWA } from '@vite-pwa/sveltekit';
 import { defineConfig } from 'vite';
 
+const require = createRequire(import.meta.url);
+const svelteKitPwaRequire = createRequire(require.resolve('@vite-pwa/sveltekit'));
+const vitePluginPwaRequire = createRequire(svelteKitPwaRequire.resolve('vite-plugin-pwa'));
+const workboxWindowPath = vitePluginPwaRequire.resolve('workbox-window');
+
 export default defineConfig({
+  resolve: {
+    alias: {
+      'workbox-window': workboxWindowPath
+    }
+  },
   plugins: [
     tailwindcss(),
     sveltekit(),
@@ -46,6 +57,7 @@ export default defineConfig({
       workbox: {
         globPatterns: ['client/**/*.{js,css,ico,png,svg,webp,woff,woff2}'],
         globIgnores: ['**/api/**'],
+        navigateFallback: '/offline',
         navigateFallbackDenylist: [/^\/api\//, /^\/health$/]
       }
     })

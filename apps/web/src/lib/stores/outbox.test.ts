@@ -237,7 +237,8 @@ describe('OutboxStore (offline queue)', () => {
     };
     const fakeDb = {
       objectStoreNames: { contains: () => true },
-      transaction: () => fakeTx
+      transaction: () => fakeTx,
+      close: vi.fn()
     };
     const fakeOpenReq = {
       result: fakeDb,

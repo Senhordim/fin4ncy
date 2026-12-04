@@ -21,8 +21,49 @@
   let activeFilter = $state<FilterTab>(
     page.url.searchParams.get('filter') === 'review' ? 'review' : 'all'
   );
+  let lastQuerySignature = '';
+
+  function buildServerFilters(qText: string, filter: FilterTab) {
+    const trimmed = qText.trim();
+    return {
+      ...(trimmed ? { q: trimmed } : {}),
+      ...(filter === 'expense' || filter === 'income' ? { type: filter } : {}),
+      ...(filter === 'review' ? { needs_review: true } : {})
+    };
+  }
+
+  $effect(() => {
+    const qText = search;
+    const filter = activeFilter;
+    const demo = app.isDemoMode;
+    const authed = app.isAuthenticated;
+
+    if (demo || !authed) return;
+
+    const filters = buildServerFilters(qText, filter);
+    const sig = JSON.stringify(filters);
+    if (sig === lastQuerySignature) return;
+
+    const delay = qText.trim() ? 300 : 0;
+    const timer = setTimeout(() => {
+      lastQuerySignature = sig;
+      void app.fetchTransactions(filters);
+    }, delay);
+
+    return () => clearTimeout(timer);
+  });
+
+  function measureRow(node: HTMLDivElement) {
+    get(virtualizer).measureElement(node);
+    return {
+      update() {
+        get(virtualizer).measureElement(node);
+      }
+    };
+  }
 
   const filteredTransactions = $derived.by(() => {
+    if (!app.isDemoMode) return app.transactions;
     const q = search.trim().toLowerCase();
     return app.transactions.filter((tx) => {
       if (activeFilter === 'expense' && tx.type !== 'expense') return false;
@@ -205,6 +246,8 @@
           {@const row = virtualRows[vItem.index]}
           {#if row}
             <div
+              data-index={vItem.index}
+              use:measureRow
               class="absolute top-0 left-0 w-full"
               style="transform: translateY({vItem.start}px);"
             >

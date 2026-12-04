@@ -82,49 +82,65 @@ export function createIndexedDbOutboxStorage(): OutboxStorage {
   return {
     async getAll() {
       const db = await openOutboxDb();
-      return new Promise<OutboxEntry[]>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.getAll();
-        req.onsuccess = () => {
-          const rows = (req.result as OutboxEntry[]) ?? [];
-          rows.sort((a, b) => a.created_at.localeCompare(b.created_at));
-          resolve(rows);
-        };
-        req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
-        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB read transaction failed'));
-        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read transaction aborted'));
-      });
+      try {
+        return await new Promise<OutboxEntry[]>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const rows = (req.result as OutboxEntry[]) ?? [];
+            rows.sort((a, b) => a.created_at.localeCompare(b.created_at));
+            resolve(rows);
+          };
+          req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB read transaction failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read transaction aborted'));
+        });
+      } finally {
+        db.close();
+      }
     },
     async put(entry) {
       const db = await openOutboxDb();
-      return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).put(entry);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
-        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write transaction aborted'));
-      });
+      try {
+        return await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).put(entry);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write transaction aborted'));
+        });
+      } finally {
+        db.close();
+      }
     },
     async delete(id) {
       const db = await openOutboxDb();
-      return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).delete(id);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
-        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete transaction aborted'));
-      });
+      try {
+        return await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete transaction aborted'));
+        });
+      } finally {
+        db.close();
+      }
     },
     async clear() {
       const db = await openOutboxDb();
-      return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).clear();
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
-        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB clear transaction aborted'));
-      });
+      try {
+        return await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB clear transaction aborted'));
+        });
+      } finally {
+        db.close();
+      }
     }
   };
 }
@@ -268,6 +284,49 @@ export class OutboxStore {
     this.clearRetryTimer();
     await this.storage.clear();
     this.pending = [];
+  }
+
+  async retryFailed(customSender?: OutboxSender): Promise<{ synced: number; failed: number }> {
+    const failedEntries = this.pending.filter(
+      (e) =>
+        e.status === 'failed' &&
+        (this.activeUserId === null || e.user_id === this.activeUserId)
+    );
+    if (failedEntries.length === 0) {
+      return { synced: 0, failed: 0 };
+    }
+
+    const updatedMap = new Map<string, OutboxEntry>();
+    for (const entry of failedEntries) {
+      const reset: OutboxEntry = {
+        ...entry,
+        status: 'pending',
+        attempts: 0,
+        last_error: undefined,
+        next_retry_at: null
+      };
+      await this.storage.put(reset);
+      updatedMap.set(entry.id, reset);
+    }
+
+    this.pending = this.pending.map((e) => updatedMap.get(e.id) ?? e);
+    return this.syncAll(customSender);
+  }
+
+  async discardFailed(): Promise<number> {
+    const failedEntries = this.pending.filter(
+      (e) =>
+        e.status === 'failed' &&
+        (this.activeUserId === null || e.user_id === this.activeUserId)
+    );
+    if (failedEntries.length === 0) return 0;
+
+    const failedIds = new Set(failedEntries.map((e) => e.id));
+    for (const id of failedIds) {
+      await this.storage.delete(id);
+    }
+    this.pending = this.pending.filter((e) => !failedIds.has(e.id));
+    return failedIds.size;
   }
 
   async syncAll(customSender?: OutboxSender): Promise<{ synced: number; failed: number }> {

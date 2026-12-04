@@ -111,6 +111,21 @@ export function isDemoModeEnabled(options: {
   return options.publicEnableDemo === 'true' || Boolean(options.isDev);
 }
 
+export function shouldRestoreDemoMode(options: {
+  storedFlag: string | null;
+  publicEnableDemo?: string;
+  isDev?: boolean;
+}): boolean {
+  return options.storedFlag === '1' && isDemoModeEnabled(options);
+}
+
+export function shiftMonthKey(monthKey: string, deltaMonths: number): string {
+  const [y, m] = monthKey.split('-').map((n) => Number.parseInt(n, 10));
+  if (!y || !m) return currentMonthKey();
+  const d = new Date(y, m - 1 + deltaMonths, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
 export function formatMonthLabel(monthKey: string): string {
   const [y, m] = monthKey.split('-').map((n) => Number.parseInt(n, 10));
   if (!y || !m) return monthKey;

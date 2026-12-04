@@ -1,5 +1,6 @@
 import { browser } from '$app/environment';
 import { goto } from '$app/navigation';
+import { env } from '$env/dynamic/public';
 import {
   DEFAULT_CURRENCY,
   formatCents,
@@ -27,7 +28,13 @@ import type {
   Transaction,
   UserProfile
 } from '$lib/api/types';
-import { currentMonthKey, getMonthDateRange, toDateKey } from '$lib/utils';
+import {
+  currentMonthKey,
+  getMonthDateRange,
+  shiftMonthKey,
+  shouldRestoreDemoMode,
+  toDateKey
+} from '$lib/utils';
 import {
   computeDemoBudgets,
   createDemoTransactions,
@@ -41,6 +48,12 @@ import { outbox } from './outbox.svelte';
 import { toast } from './toast.svelte';
 
 const DEMO_STORAGE_KEY = 'fin4ncy:demo-mode';
+
+export interface TransactionFilters {
+  q?: string;
+  type?: 'expense' | 'income';
+  needs_review?: boolean;
+}
 
 class AppStore {
   user = $state<UserProfile | null>(null);
@@ -61,7 +74,9 @@ class AppStore {
   categories = $state<Category[]>([]);
   transactions = $state<Transaction[]>([]);
   transactionsNextCursor = $state<string | null>(null);
+  loadingTransactions = $state(false);
   loadingMoreTransactions = $state(false);
+  transactionFilters = $state<TransactionFilters>({});
   apiSummary = $state<AnalyticsSummary | null>(null);
   apiCategoryBreakdown = $state<CategoryBreakdownItem[] | null>(null);
   rules = $state<CategorizationRule[]>([]);
@@ -257,7 +272,9 @@ class AppStore {
     this.categories = [];
     this.transactions = [];
     this.transactionsNextCursor = null;
+    this.loadingTransactions = false;
     this.loadingMoreTransactions = false;
+    this.transactionFilters = {};
     this.apiSummary = null;
     this.apiCategoryBreakdown = null;
     this.rules = [];
@@ -273,7 +290,15 @@ class AppStore {
       void this.handleAuthLost();
     });
 
-    const isDemoStored = localStorage.getItem(DEMO_STORAGE_KEY) === '1';
+    const rawDemoFlag = localStorage.getItem(DEMO_STORAGE_KEY);
+    const isDemoStored = shouldRestoreDemoMode({
+      storedFlag: rawDemoFlag,
+      publicEnableDemo: env.PUBLIC_ENABLE_DEMO,
+      isDev: import.meta.env.DEV
+    });
+    if (rawDemoFlag === '1' && !isDemoStored) {
+      localStorage.removeItem(DEMO_STORAGE_KEY);
+    }
     if (isDemoStored) {
       outbox.setPaused(true);
     }
@@ -355,6 +380,78 @@ class AppStore {
     this.budgets = computeDemoBudgets(this.demoBudgetSpecs, this.transactions, this.categories);
   }
 
+  private applyCategoryBreakdown(
+    items: CategoryBreakdownItem[],
+    categoriesList: Category[] = this.categories
+  ): void {
+    const catById = new Map(categoriesList.map((c) => [c.id, c]));
+    this.apiCategoryBreakdown = items.map((item) => {
+      const cat = item.category_id ? catById.get(item.category_id) : undefined;
+      return {
+        ...item,
+        color: cat?.color ?? item.color ?? '#64748B',
+        icon: cat?.icon ?? item.icon ?? 'tag'
+      };
+    });
+  }
+
+  async refreshDashboardAnalytics(): Promise<void> {
+    if (this.isDemoMode) {
+      this.recomputeDemoBudgets();
+      return;
+    }
+    const { dateFrom, dateTo } = getMonthDateRange(this.selectedMonth);
+    const [accounts, budgets, summary, byCategory] = await Promise.all([
+      apiClient.listAccounts(),
+      apiClient.listBudgets(this.selectedMonth),
+      apiClient.getSummary(dateFrom, dateTo),
+      apiClient.getByCategory(dateFrom, dateTo, 'expense')
+    ]);
+    this.accounts = accounts;
+    this.budgets = budgets;
+    this.apiSummary = summary;
+    this.applyCategoryBreakdown(byCategory);
+  }
+
+  async setSelectedMonth(monthKey: string): Promise<void> {
+    this.selectedMonth = monthKey;
+    if (this.isDemoMode) {
+      this.recomputeDemoBudgets();
+      return;
+    }
+    const { dateFrom, dateTo } = getMonthDateRange(monthKey);
+    const [summary, byCategory, budgets] = await Promise.all([
+      apiClient.getSummary(dateFrom, dateTo),
+      apiClient.getByCategory(dateFrom, dateTo, 'expense'),
+      apiClient.listBudgets(monthKey)
+    ]);
+    this.apiSummary = summary;
+    this.applyCategoryBreakdown(byCategory);
+    this.budgets = budgets;
+  }
+
+  async shiftSelectedMonth(deltaMonths: number): Promise<void> {
+    await this.setSelectedMonth(shiftMonthKey(this.selectedMonth, deltaMonths));
+  }
+
+  async fetchTransactions(filters?: TransactionFilters): Promise<void> {
+    if (filters !== undefined) {
+      this.transactionFilters = filters;
+    }
+    if (this.isDemoMode) return;
+    this.loadingTransactions = true;
+    try {
+      const txPage = await apiClient.listTransactions({
+        limit: 100,
+        ...this.transactionFilters
+      });
+      this.transactions = txPage.data;
+      this.transactionsNextCursor = txPage.next_cursor ?? null;
+    } finally {
+      this.loadingTransactions = false;
+    }
+  }
+
   async refreshAllFromApi(): Promise<void> {
     if (this.isDemoMode) {
       this.recomputeDemoBudgets();
@@ -364,7 +461,7 @@ class AppStore {
     const [accounts, categories, txPage, rules, budgets, summary, byCategory] = await Promise.all([
       apiClient.listAccounts(),
       apiClient.listCategories(),
-      apiClient.listTransactions({ limit: 100 }),
+      apiClient.listTransactions({ limit: 100, ...this.transactionFilters }),
       apiClient.listRules(),
       apiClient.listBudgets(this.selectedMonth),
       apiClient.getSummary(dateFrom, dateTo),
@@ -377,15 +474,7 @@ class AppStore {
     this.rules = rules;
     this.budgets = budgets;
     this.apiSummary = summary;
-    const catById = new Map(categories.map((c) => [c.id, c]));
-    this.apiCategoryBreakdown = byCategory.map((item) => {
-      const cat = item.category_id ? catById.get(item.category_id) : undefined;
-      return {
-        ...item,
-        color: cat?.color ?? item.color ?? '#64748B',
-        icon: cat?.icon ?? item.icon ?? 'tag'
-      };
-    });
+    this.applyCategoryBreakdown(byCategory, categories);
   }
 
   async loadMoreTransactions(): Promise<void> {
@@ -396,7 +485,8 @@ class AppStore {
     try {
       const nextPage = await apiClient.listTransactions({
         limit: 100,
-        cursor: this.transactionsNextCursor
+        cursor: this.transactionsNextCursor,
+        ...this.transactionFilters
       });
       const existingIds = new Set(this.transactions.map((t) => t.id));
       const appended = nextPage.data.filter((t) => !existingIds.has(t.id));
@@ -540,7 +630,8 @@ class AppStore {
       toast.success('Lançamento salvo', {
         description: saved.description
       });
-      void this.refreshAllFromApi();
+      // Preserva paginação e filtros já carregados no Extrato, atualizando saldos e analytics
+      void this.refreshDashboardAnalytics();
     } catch (err) {
       if (err instanceof ApiError && err.problem.code === 'NETWORK_ERROR') {
         await outbox.enqueue(input, idempotencyKey, this.user?.id ?? null);
