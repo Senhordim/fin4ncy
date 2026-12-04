@@ -19,6 +19,8 @@ import {
 } from '@fin4ncy/db';
 import {
   DEFAULT_AI_CONFIDENCE_THRESHOLD,
+  DEFAULT_TIMEZONE,
+  formatDateInTimezone,
   generateUuidV7,
   normalizeDescription,
 } from '@fin4ncy/shared';
@@ -168,8 +170,20 @@ transactionRoutes.openapi(listRoute, async (c) => {
     if (query.needs_review !== undefined) {
       conditions.push(eq(transactions.needsReview, query.needs_review));
     }
-    if (query.date_from) conditions.push(gte(transactions.occurredAt, new Date(query.date_from)));
-    if (query.date_to) conditions.push(lte(transactions.occurredAt, new Date(query.date_to)));
+    if (query.date_from) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(query.date_from)) {
+        conditions.push(gte(transactions.occurredOn, query.date_from));
+      } else {
+        conditions.push(gte(transactions.occurredAt, new Date(query.date_from)));
+      }
+    }
+    if (query.date_to) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(query.date_to)) {
+        conditions.push(lte(transactions.occurredOn, query.date_to));
+      } else {
+        conditions.push(lte(transactions.occurredAt, new Date(query.date_to)));
+      }
+    }
     if (query.q) {
       const pattern = `%${query.q.trim()}%`;
       conditions.push(
@@ -276,13 +290,40 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
   const db = c.get('db');
   const body = c.req.valid('json');
   const occurredAt = new Date(body.occurred_at);
-  const occurredOn = occurredAt.toISOString().slice(0, 10);
   const normalizedDesc = normalizeDescription(body.description);
-  const currency = body.currency ?? 'BRL';
   const idempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
   const created = await withUserContext(db, userId, async (tx) => {
     const sourceAccount = await assertOwnedAccount(tx, userId, body.account_id);
+    if (sourceAccount.isArchived) {
+      throw unprocessable(
+        'Cannot create transactions in an archived account.',
+        [{ field: 'account_id', message: 'Account is archived' }],
+        'ACCOUNT_ARCHIVED',
+      );
+    }
+
+    const accountCurrency = sourceAccount.currency.trim();
+    if (body.currency && body.currency !== accountCurrency) {
+      throw unprocessable(
+        `Transaction currency (${body.currency}) must match account currency (${accountCurrency}).`,
+        [{ field: 'currency', message: `Expected "${accountCurrency}"` }],
+        'CURRENCY_MISMATCH',
+      );
+    }
+    const currency = accountCurrency;
+
+    const [userPrefs] = await tx
+      .select({
+        timezone: users.timezone,
+        aiConfidenceThreshold: users.aiConfidenceThreshold,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    const userTimezone = userPrefs?.timezone || DEFAULT_TIMEZONE;
+    const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
 
     // Handle atomic transfer pair (out + in)
     if (body.type === 'transfer') {
@@ -292,22 +333,20 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
         ]);
       }
 
-      const [destAccount] = await tx
-        .select()
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.id, body.transfer_account_id),
-            eq(accounts.userId, userId),
-            isNull(accounts.deletedAt),
-          ),
-        )
-        .limit(1);
-
-      if (!destAccount) {
-        throw unprocessable('Destination account not found.', [
-          { field: 'transfer_account_id', message: 'Destination account does not exist' },
-        ]);
+      const destAccount = await assertOwnedAccount(tx, userId, body.transfer_account_id);
+      if (destAccount.isArchived) {
+        throw unprocessable(
+          'Cannot transfer to an archived account.',
+          [{ field: 'transfer_account_id', message: 'Destination account is archived' }],
+          'ACCOUNT_ARCHIVED',
+        );
+      }
+      if (destAccount.currency.trim() !== currency) {
+        throw unprocessable(
+          `Destination account currency (${destAccount.currency.trim()}) must match source account currency (${currency}).`,
+          [{ field: 'transfer_account_id', message: `Expected currency "${currency}"` }],
+          'CURRENCY_MISMATCH',
+        );
       }
 
       const pair = buildTransferPair({
@@ -402,14 +441,8 @@ transactionRoutes.openapi(createTransactionRoute, async (c) => {
     let categorizationRuleId: string | null = null;
 
     if (!categoryId) {
-      const [userRow] = await tx
-        .select({ aiConfidenceThreshold: users.aiConfidenceThreshold })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-
-      const threshold = userRow?.aiConfidenceThreshold
-        ? Number(userRow.aiConfidenceThreshold)
+      const threshold = userPrefs?.aiConfidenceThreshold
+        ? Number(userPrefs.aiConfidenceThreshold)
         : DEFAULT_AI_CONFIDENCE_THRESHOLD;
 
       const aiResult = await categorizeTransaction(tx, {
@@ -649,7 +682,10 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
 
   const outcome = await withUserContext(db, userId, async (tx) => {
     const [userRow] = await tx
-      .select({ aiConfidenceThreshold: users.aiConfidenceThreshold })
+      .select({
+        aiConfidenceThreshold: users.aiConfidenceThreshold,
+        timezone: users.timezone,
+      })
       .from(users)
       .where(eq(users.id, userId))
       .limit(1);
@@ -657,6 +693,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
     const threshold = userRow?.aiConfidenceThreshold
       ? Number(userRow.aiConfidenceThreshold)
       : DEFAULT_AI_CONFIDENCE_THRESHOLD;
+    const userTimezone = userRow?.timezone || DEFAULT_TIMEZONE;
 
     let resolvedAccountId: string | null = body.account_id ?? null;
     if (resolvedAccountId) {
@@ -706,7 +743,7 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
       draft.type !== 'transfer'
     ) {
       const occurredAt = new Date(draft.occurred_at);
-      const occurredOn = occurredAt.toISOString().slice(0, 10);
+      const occurredOn = formatDateInTimezone(occurredAt, userTimezone);
       const txId = generateUuidV7();
       const quickIdempotencyKey = c.req.header('Idempotency-Key')?.trim() ?? null;
 
@@ -857,30 +894,61 @@ transactionRoutes.openapi(updateRoute, async (c) => {
       .select()
       .from(transactions)
       .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .for('update')
       .limit(1);
 
     if (!existing) return null;
 
-    const occurredAt = body.occurred_at ? new Date(body.occurred_at) : undefined;
+    let counterpart: typeof transactions.$inferSelect | null = null;
+    if (existing.type === 'transfer' && existing.counterpartTransactionId) {
+      const [foundCounterpart] = await tx
+        .select()
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.id, existing.counterpartTransactionId),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .for('update')
+        .limit(1);
+      counterpart = foundCounterpart ?? null;
+    }
+
+    let occurredAt: Date | undefined;
+    let occurredOn: string | undefined;
+    if (body.occurred_at) {
+      occurredAt = new Date(body.occurred_at);
+      const [userRow] = await tx
+        .select({ timezone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      occurredOn = formatDateInTimezone(occurredAt, userRow?.timezone || DEFAULT_TIMEZONE);
+    }
+
+    const patchFields = {
+      ...(body.amount_cents !== undefined ? { amountCents: body.amount_cents } : {}),
+      ...(body.description !== undefined
+        ? {
+            description: body.description.trim(),
+            normalizedDescription: normalizeDescription(body.description),
+          }
+        : {}),
+      ...(body.merchant_name !== undefined ? { merchantName: body.merchant_name } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      ...(occurredAt && occurredOn ? { occurredAt, occurredOn } : {}),
+      updatedAt: new Date(),
+    };
+
     const [row] = await tx
       .update(transactions)
-      .set({
-        ...(body.amount_cents !== undefined ? { amountCents: body.amount_cents } : {}),
-        ...(body.description !== undefined
-          ? {
-              description: body.description.trim(),
-              normalizedDescription: normalizeDescription(body.description),
-            }
-          : {}),
-        ...(body.merchant_name !== undefined ? { merchantName: body.merchant_name } : {}),
-        ...(body.notes !== undefined ? { notes: body.notes } : {}),
-        ...(occurredAt
-          ? { occurredAt, occurredOn: occurredAt.toISOString().slice(0, 10) }
-          : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(transactions.id, id))
+      .set(patchFields)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
       .returning();
+
+    if (!row) return null;
 
     if (body.amount_cents !== undefined && body.amount_cents !== existing.amountCents) {
       const oldDelta = getSignedDelta(existing.type, existing.amountCents, existing.transferDirection);
@@ -892,10 +960,45 @@ transactionRoutes.openapi(updateRoute, async (c) => {
           cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${diff}`,
           updatedAt: new Date(),
         })
-        .where(eq(accounts.id, existing.accountId));
+        .where(and(eq(accounts.id, existing.accountId), eq(accounts.userId, userId)));
     }
 
-    return row ?? null;
+    if (counterpart) {
+      const [updatedCounterpart] = await tx
+        .update(transactions)
+        .set(patchFields)
+        .where(
+          and(
+            eq(transactions.id, counterpart.id),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .returning();
+
+      if (updatedCounterpart && body.amount_cents !== undefined && body.amount_cents !== counterpart.amountCents) {
+        const oldCpDelta = getSignedDelta(
+          counterpart.type,
+          counterpart.amountCents,
+          counterpart.transferDirection,
+        );
+        const newCpDelta = getSignedDelta(
+          counterpart.type,
+          body.amount_cents,
+          counterpart.transferDirection,
+        );
+        const cpDiff = newCpDelta - oldCpDelta;
+        await tx
+          .update(accounts)
+          .set({
+            cachedBalanceCents: sql`${accounts.cachedBalanceCents} + ${cpDiff}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(accounts.id, counterpart.accountId), eq(accounts.userId, userId)));
+      }
+    }
+
+    return row;
   });
 
   if (!updated) throw notFound('Transaction not found.');
@@ -926,6 +1029,7 @@ transactionRoutes.openapi(deleteRoute, async (c) => {
       .select()
       .from(transactions)
       .where(and(eq(transactions.id, id), eq(transactions.userId, userId), isNull(transactions.deletedAt)))
+      .for('update')
       .limit(1);
 
     if (!existing) return false;
@@ -942,28 +1046,40 @@ transactionRoutes.openapi(deleteRoute, async (c) => {
             isNull(transactions.deletedAt),
           ),
         )
+        .for('update')
         .limit(1);
       if (counterpart) toDelete.push(counterpart);
     }
 
     const now = new Date();
+    let deletedCount = 0;
     for (const item of toDelete) {
-      await tx
+      const updatedRows = await tx
         .update(transactions)
         .set({ deletedAt: now, updatedAt: now })
-        .where(eq(transactions.id, item.id));
+        .where(
+          and(
+            eq(transactions.id, item.id),
+            eq(transactions.userId, userId),
+            isNull(transactions.deletedAt),
+          ),
+        )
+        .returning({ id: transactions.id });
 
-      const signedDelta = getSignedDelta(item.type, item.amountCents, item.transferDirection);
-      await tx
-        .update(accounts)
-        .set({
-          cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${signedDelta}`,
-          updatedAt: now,
-        })
-        .where(eq(accounts.id, item.accountId));
+      if (updatedRows.length > 0) {
+        deletedCount += 1;
+        const signedDelta = getSignedDelta(item.type, item.amountCents, item.transferDirection);
+        await tx
+          .update(accounts)
+          .set({
+            cachedBalanceCents: sql`${accounts.cachedBalanceCents} - ${signedDelta}`,
+            updatedAt: now,
+          })
+          .where(and(eq(accounts.id, item.accountId), eq(accounts.userId, userId)));
+      }
     }
 
-    return true;
+    return deletedCount > 0;
   });
 
   if (!deleted) throw notFound('Transaction not found.');

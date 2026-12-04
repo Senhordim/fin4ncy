@@ -91,50 +91,105 @@ export function formatCents(
 }
 
 /**
- * Parses Brazilian/international decimal string inputs (e.g. "89,90", "R$ 1.234,56", "89.90")
- * into exact integer cents using string manipulation (no float multiplication bugs).
+ * Parses Brazilian/international decimal string inputs (e.g. "89,90", "R$ 1.234,56", "$1,234.56", "89.90")
+ * into exact integer cents with half-up rounding (never truncating) and strict validation.
+ *
+ * Separator rules:
+ * - Both `.` and `,` present: the last separator is the decimal mark; the other must form valid 3-digit thousands groups.
+ * - Multiple occurrences of the same separator (e.g. "1.234.567" or "1,234,567"): treated as thousands groups (must be 3-digit groups).
+ * - Single separator (e.g. "10,006", "10.005", "1,234", "1.234"): treated symmetrically as decimal separator and rounded half-up to 2 decimal places.
  */
 export function parseDecimalToCents(input: string): number {
-  const cleaned = input.replace(/[^\d.,-]/g, '').trim();
-  if (!cleaned) {
+  const trimmed = input.trim();
+  if (!trimmed) {
     throw new RangeError(`Cannot parse monetary value: "${input}"`);
   }
 
-  const isNegative = cleaned.startsWith('-');
-  const unsigned = isNegative ? cleaned.slice(1) : cleaned;
+  // Strip optional leading/trailing currency symbols/codes and whitespace, rejecting arbitrary letters
+  const stripped = trimmed
+    .replace(/^(?:R\$|US\$|\$|€|£|BRL|USD|EUR)\s*/i, '')
+    .replace(/\s*(?:R\$|US\$|\$|€|£|BRL|USD|EUR)$/i, '')
+    .replace(/\s+/g, '');
 
-  const lastComma = unsigned.lastIndexOf(',');
-  const lastDot = unsigned.lastIndexOf('.');
-  const sepIndex = Math.max(lastComma, lastDot);
+  if (!/^[+-]?(?:\d+[.,]?)+$/.test(stripped) || !/\d/.test(stripped)) {
+    throw new RangeError(`Cannot parse monetary value: "${input}"`);
+  }
+
+  const isNegative = stripped.startsWith('-');
+  const unsigned = stripped.startsWith('-') || stripped.startsWith('+') ? stripped.slice(1) : stripped;
+
+  if (!unsigned || unsigned.startsWith('.') || unsigned.startsWith(',') || /[.,]{2}/.test(unsigned)) {
+    throw new RangeError(`Cannot parse monetary value: "${input}"`);
+  }
+
+  const dotCount = (unsigned.match(/\./g) ?? []).length;
+  const commaCount = (unsigned.match(/,/g) ?? []).length;
 
   let integerPart: string;
-  let fractionalPart: string;
+  let fractionalPart = '';
 
-  if (sepIndex === -1) {
-    integerPart = unsigned.replace(/[.,]/g, '');
-    fractionalPart = '00';
+  const isValidThousandsGroups = (part: string, sep: '.' | ','): boolean => {
+    const groups = part.split(sep);
+    if (groups.length < 2) return /^\d+$/.test(part);
+    const [first, ...rest] = groups;
+    if (!first || !/^\d{1,3}$/.test(first)) return false;
+    return rest.every((g) => /^\d{3}$/.test(g));
+  };
+
+  if (dotCount === 0 && commaCount === 0) {
+    integerPart = unsigned;
+  } else if (dotCount > 0 && commaCount > 0) {
+    const lastDot = unsigned.lastIndexOf('.');
+    const lastComma = unsigned.lastIndexOf(',');
+    const decSep: '.' | ',' = lastComma > lastDot ? ',' : '.';
+    const thouSep: '.' | ',' = decSep === ',' ? '.' : ',';
+    const decIdx = Math.max(lastDot, lastComma);
+
+    const before = unsigned.slice(0, decIdx);
+    const after = unsigned.slice(decIdx + 1);
+    if (before.includes(decSep) || after.includes(thouSep) || !/^\d+$/.test(after)) {
+      throw new RangeError(`Cannot parse monetary value: "${input}"`);
+    }
+    if (!isValidThousandsGroups(before, thouSep)) {
+      throw new RangeError(`Cannot parse monetary value: "${input}"`);
+    }
+    integerPart = before.split(thouSep).join('');
+    fractionalPart = after;
   } else {
-    const afterSep = unsigned.slice(sepIndex + 1);
-    // Treat as thousands separator if exactly 3 digits follow and only one separator kind appears with leading digits
-    if (afterSep.length === 3 && unsigned.indexOf(unsigned[sepIndex]!) !== -1 && lastComma === -1) {
-      integerPart = unsigned.replace(/[.,]/g, '');
-      fractionalPart = '00';
-    } else if (afterSep.length === 3 && lastDot === -1 && unsigned.slice(0, sepIndex).includes(',')) {
-      integerPart = unsigned.replace(/[.,]/g, '');
-      fractionalPart = '00';
+    const sep: '.' | ',' = dotCount > 0 ? '.' : ',';
+    const count = dotCount > 0 ? dotCount : commaCount;
+
+    if (count > 1) {
+      if (!isValidThousandsGroups(unsigned, sep)) {
+        throw new RangeError(`Cannot parse monetary value: "${input}"`);
+      }
+      integerPart = unsigned.split(sep).join('');
     } else {
-      integerPart = unsigned.slice(0, sepIndex).replace(/[.,]/g, '');
-      fractionalPart = afterSep.replace(/[.,]/g, '').padEnd(2, '0').slice(0, 2);
+      const idx = unsigned.indexOf(sep);
+      const before = unsigned.slice(0, idx);
+      const after = unsigned.slice(idx + 1);
+      if (!/^\d+$/.test(before) || !/^\d+$/.test(after)) {
+        throw new RangeError(`Cannot parse monetary value: "${input}"`);
+      }
+      integerPart = before;
+      fractionalPart = after;
     }
   }
 
-  if (!/^\d+$/.test(integerPart || '0') || !/^\d{2}$/.test(fractionalPart)) {
-    throw new RangeError(`Cannot parse monetary value: "${input}"`);
+  let fracCents = 0;
+  if (fractionalPart.length === 1) {
+    fracCents = Number.parseInt(fractionalPart, 10) * 10;
+  } else if (fractionalPart.length === 2) {
+    fracCents = Number.parseInt(fractionalPart, 10);
+  } else if (fractionalPart.length >= 3) {
+    const base = Number.parseInt(fractionalPart.slice(0, 2), 10);
+    const roundDigit = Number.parseInt(fractionalPart[2]!, 10);
+    fracCents = base + (roundDigit >= 5 ? 1 : 0);
   }
 
-  const cents = Number.parseInt(integerPart || '0', 10) * 100 + Number.parseInt(fractionalPart, 10);
+  const cents = Number.parseInt(integerPart, 10) * 100 + fracCents;
   if (!Number.isSafeInteger(cents)) {
     throw new RangeError(`Monetary value out of range: "${input}"`);
   }
-  return isNegative ? -cents : cents;
+  return isNegative ? (cents === 0 ? 0 : -cents) : cents;
 }

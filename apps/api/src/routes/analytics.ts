@@ -187,6 +187,11 @@ analyticsRoutes.openapi(byCategoryRoute, async (c) => {
   return c.json({ data }, 200);
 });
 
+export function buildCashflowBucketSql(granularity: 'day' | 'week' | 'month') {
+  const truncLit = sql.raw(`'${granularity}'`);
+  return sql<string>`to_char(date_trunc(${truncLit}, ${transactions.occurredOn}::timestamp), 'YYYY-MM-DD')`;
+}
+
 // GET /analytics/cashflow
 const cashflowRoute = createRoute({
   method: 'get',
@@ -235,7 +240,7 @@ analyticsRoutes.openapi(cashflowRoute, async (c) => {
     ];
     if (account_id) conditions.push(eq(transactions.accountId, account_id));
 
-    const bucketExpr = sql<string>`to_char(date_trunc(${granularity}, ${transactions.occurredOn}::timestamp), 'YYYY-MM-DD')`;
+    const bucketExpr = buildCashflowBucketSql(granularity);
 
     const rows = await tx
       .select({
@@ -245,8 +250,8 @@ analyticsRoutes.openapi(cashflowRoute, async (c) => {
       })
       .from(transactions)
       .where(and(...conditions))
-      .groupBy(bucketExpr)
-      .orderBy(bucketExpr);
+      .groupBy(sql`1`)
+      .orderBy(sql`1`);
 
     return rows.map((r) => {
       const income = Number(r.income);
