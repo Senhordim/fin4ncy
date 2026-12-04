@@ -257,10 +257,15 @@ interface RawNeighborRow {
  */
 export async function searchSemanticMemory(
   db: DbExecutor,
-  input: EmbeddingTextInput & { userId: string; type: CategoryKind },
+  input: EmbeddingTextInput & {
+    userId: string;
+    type: CategoryKind;
+    runDb?: <T>(fn: (tx: DbExecutor) => Promise<T>) => Promise<T>;
+  },
 ): Promise<SemanticSearchResult> {
   const embeddingText = buildEmbeddingText(input);
 
+  // External network call MUST execute outside any DB transaction / runDb
   let embedding: number[];
   let model: string;
   try {
@@ -272,9 +277,8 @@ export async function searchSemanticMemory(
   }
 
   const vectorLiteral = formatPgVector(embedding);
-
-  try {
-    const rows = (await db.execute(sql`
+  const queryDb = (tx: DbExecutor) =>
+    tx.execute(sql`
       SELECT
         id,
         corrected_category_id,
@@ -288,7 +292,10 @@ export async function searchSemanticMemory(
         AND embedding IS NOT NULL
       ORDER BY embedding <=> ${vectorLiteral}::vector ASC
       LIMIT 5
-    `)) as unknown as RawNeighborRow[];
+    `);
+
+  try {
+    const rows = (await (input.runDb ? input.runDb(queryDb) : queryDb(db))) as unknown as RawNeighborRow[];
 
     const list = Array.isArray(rows) ? rows : [];
     const neighbors: SemanticNeighbor[] = list.map((row) => {

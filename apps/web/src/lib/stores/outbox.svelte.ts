@@ -33,10 +33,13 @@ const STORE_NAME = 'pending_transactions';
 const DEFAULT_BASE_RETRY_DELAY_MS = 2000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 
-function isClient4xxError(err: unknown): boolean {
+const TRANSIENT_4XX_STATUSES = new Set([401, 408, 409, 429]);
+
+function isPermanentClientError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const status = (err as { status?: unknown }).status;
-  return typeof status === 'number' && status >= 400 && status < 500;
+  if (typeof status !== 'number') return false;
+  return status >= 400 && status < 500 && !TRANSIENT_4XX_STATUSES.has(status);
 }
 
 export function createMemoryOutboxStorage(): OutboxStorage {
@@ -218,7 +221,13 @@ export class OutboxStore {
       });
     }
 
-    if (this.isOnline && !this.paused && this.pending.length > 0 && this.sender) {
+    if (
+      this.isOnline &&
+      !this.paused &&
+      this.activeUserId !== null &&
+      this.pending.length > 0 &&
+      this.sender
+    ) {
       void this.syncAll();
     }
   }
@@ -263,13 +272,19 @@ export class OutboxStore {
 
   async syncAll(customSender?: OutboxSender): Promise<{ synced: number; failed: number }> {
     const fn = customSender ?? this.sender;
-    if (this.paused || !fn || this.syncing || this.pending.length === 0) {
+    if (
+      this.paused ||
+      this.activeUserId === null ||
+      !fn ||
+      this.syncing ||
+      this.pending.length === 0
+    ) {
       return { synced: 0, failed: 0 };
     }
 
     const candidates = this.pending.filter((entry) => {
       if (entry.status === 'failed') return false;
-      if (this.activeUserId !== null && entry.user_id !== this.activeUserId) return false;
+      if (entry.user_id !== this.activeUserId) return false;
       return true;
     });
 
@@ -293,8 +308,8 @@ export class OutboxStore {
         } catch (err) {
           failed += 1;
           const nextAttempts = entry.attempts + 1;
-          const clientError = isClient4xxError(err);
-          const backoffMs = clientError
+          const permanentError = isPermanentClientError(err);
+          const backoffMs = permanentError
             ? null
             : Math.min(
                 this.baseRetryDelayMs * Math.pow(2, Math.max(0, nextAttempts - 1)),
@@ -308,7 +323,7 @@ export class OutboxStore {
           const updated: OutboxEntry = {
             ...entry,
             attempts: nextAttempts,
-            status: clientError ? 'failed' : 'pending',
+            status: permanentError ? 'failed' : 'pending',
             last_error: err instanceof Error ? err.message : 'Falha na sincronização',
             next_retry_at: backoffMs !== null ? new Date(Date.now() + backoffMs).toISOString() : null
           };

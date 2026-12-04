@@ -656,11 +656,12 @@ transactionRoutes.openapi(parseTransactionRoute, async (c) => {
     accountId = parsed.data.account_id ?? null;
   }
 
-  // Item 22: External LLM parse runs OUTSIDE db.transaction
+  // Item 22 + A.1: External LLM parse runs OUTSIDE db.transaction, DB reads use short RLS transactions via runDb
   const draft = await parseTransactionText(db, {
     userId,
     text,
     defaultAccountId: accountId,
+    runDb: (fn) => withUserContext(db, userId, fn),
   });
 
   return c.json({ data: draft }, 200);
@@ -769,11 +770,12 @@ transactionRoutes.openapi(quickTransactionRoute, async (c) => {
     },
   );
 
-  // Item 22: Run external LLM parse OUTSIDE db.transaction
+  // Item 22 + A.1: Run external LLM parse OUTSIDE db.transaction, DB reads use short RLS transactions via runDb
   const draft = await parseTransactionText(db, {
     userId,
     text: body.text.trim(),
     defaultAccountId: resolvedAccountId,
+    runDb: (fn) => withUserContext(db, userId, fn),
   });
 
   const targetAccountId = draft.account_id ?? resolvedAccountId;

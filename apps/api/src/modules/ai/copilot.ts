@@ -37,6 +37,7 @@ export interface StreamCopilotResult {
   toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown>; summary: string }>;
   model: string;
   rateLimited?: boolean;
+  aborted?: boolean;
 }
 
 const MAX_TOOL_ITERATIONS = 4;
@@ -221,6 +222,17 @@ export async function streamCopilotReply(
   input: StreamCopilotInput,
   emit: (event: CopilotSseEvent) => Promise<void> | void,
 ): Promise<StreamCopilotResult> {
+  if (input.signal?.aborted) {
+    return {
+      content: '',
+      citations: [],
+      toolCalls: [],
+      model: 'aborted',
+      rateLimited: false,
+      aborted: true,
+    };
+  }
+
   const rateCheck = aiRateLimiter.consume(input.userId, 'copilot', 30, 60_000);
   if (!rateCheck.allowed) {
     await emit({
@@ -237,6 +249,7 @@ export async function streamCopilotReply(
       toolCalls: [],
       model: 'rate-limited',
       rateLimited: true,
+      aborted: false,
     };
   }
 
@@ -280,12 +293,14 @@ export async function streamCopilotReply(
     try {
       for (let step = 0; step < MAX_TOOL_ITERATIONS; step++) {
         if (input.signal?.aborted) {
+          aiCircuitBreaker.releaseHalfOpenProbe('balanced');
           return {
             content: '',
             citations: [],
             toolCalls: recordedToolCalls,
             model: modelName,
             rateLimited: false,
+            aborted: true,
           };
         }
 
@@ -373,6 +388,7 @@ export async function streamCopilotReply(
             toolCalls: recordedToolCalls,
             model: modelName,
             rateLimited: false,
+            aborted: false,
           };
         }
 
@@ -434,18 +450,31 @@ export async function streamCopilotReply(
           });
         }
       }
-    } catch {
-      if (input.signal?.aborted) {
+    } catch (err) {
+      if (input.signal?.aborted || (err instanceof Error && err.name === 'AbortError' && input.signal?.aborted)) {
+        aiCircuitBreaker.releaseHalfOpenProbe('balanced');
         return {
           content: '',
           citations: [],
           toolCalls: recordedToolCalls,
           model: modelName,
           rateLimited: false,
+          aborted: true,
         };
       }
       aiCircuitBreaker.recordFailure('balanced');
     }
+  }
+
+  if (input.signal?.aborted) {
+    return {
+      content: '',
+      citations: [],
+      toolCalls: recordedToolCalls,
+      model: modelName,
+      rateLimited: false,
+      aborted: true,
+    };
   }
 
   // Deterministic fallback / AI_MOCK_MODE path (executes real read-only tools scoped to userId)
@@ -527,5 +556,6 @@ export async function streamCopilotReply(
     toolCalls: recordedToolCalls,
     model: fallbackModel,
     rateLimited: false,
+    aborted: false,
   };
 }

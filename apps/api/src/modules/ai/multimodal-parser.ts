@@ -17,6 +17,7 @@ export interface ParseTransactionTextInput {
   text: string;
   defaultAccountId?: string | null;
   now?: Date;
+  runDb?: <T>(fn: (tx: DbExecutor) => Promise<T>) => Promise<T>;
 }
 
 export interface TranscribeAudioInput {
@@ -372,27 +373,32 @@ export async function parseTransactionText(
 ): Promise<TransactionDraft> {
   const safeText = redactPii(input.text.trim());
   const now = input.now ?? new Date();
+  const execDb = <T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> =>
+    input.runDb ? input.runDb(fn) : fn(db);
 
   let userAccounts: UserAccountOption[] = [];
   try {
-    userAccounts = await db
-      .select({
-        id: accounts.id,
-        name: accounts.name,
-        type: accounts.type,
-      })
-      .from(accounts)
-      .where(
-        and(
-          eq(accounts.userId, input.userId),
-          eq(accounts.isArchived, false),
-          isNull(accounts.deletedAt),
+    userAccounts = await execDb((tx) =>
+      tx
+        .select({
+          id: accounts.id,
+          name: accounts.name,
+          type: accounts.type,
+        })
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.userId, input.userId),
+            eq(accounts.isArchived, false),
+            isNull(accounts.deletedAt),
+          ),
         ),
-      );
+    );
   } catch {
     userAccounts = [];
   }
 
+  // External LLM call strictly outside any DB transaction
   const extracted = await parseTextWithLlm(
     safeText,
     userAccounts,
@@ -409,6 +415,7 @@ export async function parseTransactionText(
           amountCents: extracted.amountCents,
           type: extracted.type,
           accountId: extracted.accountId,
+          runDb: input.runDb,
         })
       : {
           categoryId: null,

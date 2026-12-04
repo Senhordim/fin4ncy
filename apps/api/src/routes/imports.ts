@@ -211,12 +211,13 @@ importRoutes.openapi(uploadReceiptRoute, async (c) => {
   });
 
   if (shouldProcessInline) {
-    // Item 22: Run external OCR extraction OUTSIDE db.transaction
+    // Item 22 + A.1: Run external OCR extraction OUTSIDE db.transaction, DB reads use short RLS transactions via runDb
     const drafts = await extractReceiptDraft(db, {
       userId,
       bytes,
       mimeType: file.type || 'image/jpeg',
       qrCodeText,
+      runDb: (fn) => withUserContext(db, userId, fn),
     });
 
     // Short transaction 2: persist extracted drafts

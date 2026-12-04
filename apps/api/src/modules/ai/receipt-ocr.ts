@@ -122,10 +122,8 @@ export async function extractReceiptDraft(
   input: ExtractReceiptDraftInput,
 ): Promise<TransactionDraft[]> {
   const now = new Date();
-  const runCategorization = (params: Parameters<typeof categorizeTransaction>[1]) =>
-    input.runDb
-      ? input.runDb((tx) => categorizeTransaction(tx, params))
-      : categorizeTransaction(db, params);
+  const runCategorization = (params: Omit<Parameters<typeof categorizeTransaction>[1], 'runDb'>) =>
+    categorizeTransaction(db, { ...params, runDb: input.runDb });
 
   // Priority 1: NFC-e QR Code deterministic shortcut
   if (input.qrCodeText) {

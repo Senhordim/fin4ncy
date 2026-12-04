@@ -56,6 +56,7 @@ describe('OutboxStore (offline queue)', () => {
     const storage = createMemoryOutboxStorage();
     const store = new OutboxStore(storage);
     await store.init();
+    store.setActiveUserId('user-1');
 
     await store.enqueue(makePayload({ description: 'Item 1' }), 'k-1');
     await store.enqueue(makePayload({ description: 'Item 2' }), 'k-2');
@@ -78,6 +79,7 @@ describe('OutboxStore (offline queue)', () => {
     const storage = createMemoryOutboxStorage();
     const store = new OutboxStore(storage);
     await store.init();
+    store.setActiveUserId('user-1');
 
     await store.enqueue(makePayload({ description: 'Sucesso' }), 'ok-1');
     await store.enqueue(makePayload({ description: 'Falha' }), 'fail-1');
@@ -160,6 +162,7 @@ describe('OutboxStore (offline queue)', () => {
     const storage = createMemoryOutboxStorage();
     const store = new OutboxStore(storage);
     await store.init();
+    store.setActiveUserId('user-1');
 
     await store.enqueue(makePayload({ description: 'Inválido' }), 'bad-422');
     await store.enqueue(makePayload({ description: 'Temporário' }), 'err-503');
@@ -204,6 +207,7 @@ describe('OutboxStore (offline queue)', () => {
       });
 
       await store.init(sender);
+      store.setActiveUserId('user-1');
       await store.enqueue(makePayload({ description: 'Backoff item' }), 'bk-1');
 
       const first = await store.syncAll();

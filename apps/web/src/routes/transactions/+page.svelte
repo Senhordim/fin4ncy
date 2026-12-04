@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
+  import { get } from 'svelte/store';
   import { page } from '$app/state';
   import { createVirtualizer } from '@tanstack/svelte-virtual';
   import { Loader2, Search, Sparkles, Trash2, X } from 'lucide-svelte';
@@ -72,12 +74,15 @@
 
   $effect(() => {
     const rows = virtualRows;
-    $virtualizer.setOptions({
-      count: rows.length,
-      getScrollElement: () => scrollContainerEl,
-      estimateSize: (index) => (rows[index]?.kind === 'header' ? 36 : 84),
-      getItemKey: (index) => rows[index]?.key ?? index,
-      overscan: 8
+    const scrollEl = scrollContainerEl;
+    untrack(() => {
+      get(virtualizer).setOptions({
+        count: rows.length,
+        getScrollElement: () => scrollEl,
+        estimateSize: (index) => (rows[index]?.kind === 'header' ? 36 : 84),
+        getItemKey: (index) => rows[index]?.key ?? index,
+        overscan: 8
+      });
     });
   });
 

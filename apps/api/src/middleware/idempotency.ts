@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { createMiddleware } from 'hono/factory';
-import { and, eq, gt, idempotencyKeys, withUserContext } from '@fin4ncy/db';
+import { and, eq, gt, idempotencyKeys, lt, lte, or, withUserContext } from '@fin4ncy/db';
 import { generateUuidV7 } from '@fin4ncy/shared';
 import { badRequest, conflict, unprocessable } from '../lib/errors.js';
 import type { AppEnv } from '../types.js';
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const IN_PROGRESS_STALE_TTL_MS = 60 * 1000; // 60s crash-recovery TTL for in_progress reservations
 
 export interface IdempotencyOptions {
   required?: boolean;
@@ -35,6 +36,10 @@ export function createIdempotencyMiddleware(options: IdempotencyOptions = {}) {
     const reservationId = generateUuidV7();
 
     // Atomic reservation: INSERT status='in_progress' ON CONFLICT DO NOTHING RETURNING id
+    const now = new Date();
+    const staleCutoff = new Date(now.getTime() - IN_PROGRESS_STALE_TTL_MS);
+    const expiresAt = new Date(now.getTime() + IDEMPOTENCY_TTL_MS);
+
     const outcome = await withUserContext(db, userId, async (tx) => {
       const inserted = await tx
         .insert(idempotencyKeys)
@@ -48,12 +53,45 @@ export function createIdempotencyMiddleware(options: IdempotencyOptions = {}) {
           status: 'in_progress',
           statusCode: null,
           responseBody: null,
-          expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
+          expiresAt,
         })
         .onConflictDoNothing()
         .returning({ id: idempotencyKeys.id });
 
       if (inserted.length > 0) {
+        return { reserved: true as const };
+      }
+
+      // A.8: Atomically reclaim expired keys or stale (>60s) in_progress reservations from crashed workers
+      const reclaimed = await tx
+        .update(idempotencyKeys)
+        .set({
+          id: reservationId,
+          requestHash,
+          status: 'in_progress',
+          statusCode: null,
+          responseBody: null,
+          createdAt: now,
+          expiresAt,
+        })
+        .where(
+          and(
+            eq(idempotencyKeys.userId, userId),
+            eq(idempotencyKeys.key, key),
+            eq(idempotencyKeys.method, method),
+            eq(idempotencyKeys.path, path),
+            or(
+              lte(idempotencyKeys.expiresAt, now),
+              and(
+                eq(idempotencyKeys.status, 'in_progress'),
+                lt(idempotencyKeys.createdAt, staleCutoff),
+              ),
+            ),
+          ),
+        )
+        .returning({ id: idempotencyKeys.id });
+
+      if (reclaimed.length > 0) {
         return { reserved: true as const };
       }
 
@@ -66,7 +104,7 @@ export function createIdempotencyMiddleware(options: IdempotencyOptions = {}) {
             eq(idempotencyKeys.key, key),
             eq(idempotencyKeys.method, method),
             eq(idempotencyKeys.path, path),
-            gt(idempotencyKeys.expiresAt, new Date()),
+            gt(idempotencyKeys.expiresAt, now),
           ),
         )
         .limit(1);

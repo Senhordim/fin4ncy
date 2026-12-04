@@ -97,7 +97,8 @@ export function formatCents(
  * Separator rules:
  * - Both `.` and `,` present: the last separator is the decimal mark; the other must form valid 3-digit thousands groups.
  * - Multiple occurrences of the same separator (e.g. "1.234.567" or "1,234,567"): treated as thousands groups (must be 3-digit groups).
- * - Single separator (e.g. "10,006", "10.005", "1,234", "1.234"): treated symmetrically as decimal separator and rounded half-up to 2 decimal places.
+ * - Single `.` with no `,` matching pt-BR thousands (`^[1-9]\d{0,2}\.\d{3}$`, e.g. "1.234", "R$ 1.234", "12.345"): treated as thousands separator.
+ * - Otherwise single separator (e.g. "12,5", "1,99", "10,006", "10.50", "0.005"): treated as decimal separator and rounded half-up to 2 decimal places.
  */
 export function parseDecimalToCents(input: string): number {
   const trimmed = input.trim();
@@ -164,6 +165,9 @@ export function parseDecimalToCents(input: string): number {
         throw new RangeError(`Cannot parse monetary value: "${input}"`);
       }
       integerPart = unsigned.split(sep).join('');
+    } else if (sep === '.' && /^[1-9]\d{0,2}\.\d{3}$/.test(unsigned)) {
+      // pt-BR thousands format without comma (e.g. "1.234", "R$ 1.234", "12.345")
+      integerPart = unsigned.split('.').join('');
     } else {
       const idx = unsigned.indexOf(sep);
       const before = unsigned.slice(0, idx);

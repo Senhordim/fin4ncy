@@ -34,6 +34,7 @@ export interface CategorizeInput {
   type: TransactionType;
   confidenceThreshold?: number;
   accountId?: string | null;
+  runDb?: <T>(fn: (tx: DbExecutor) => Promise<T>) => Promise<T>;
 }
 
 export interface CategorizationResult {
@@ -92,19 +93,23 @@ export async function categorizeTransaction(
 
   const threshold = input.confidenceThreshold ?? DEFAULT_AI_CONFIDENCE_THRESHOLD;
   const kind: CategoryKind = input.type;
+  const execDb = <T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> =>
+    input.runDb ? input.runDb(fn) : fn(db);
 
-  // Layer 1: Deterministic rules
-  const userRules = await db
-    .select()
-    .from(categorizationRules)
-    .where(
-      and(
-        eq(categorizationRules.userId, input.userId),
-        eq(categorizationRules.isActive, true),
-        isNull(categorizationRules.deletedAt),
-      ),
-    )
-    .orderBy(asc(categorizationRules.priority));
+  // Layer 1: Deterministic rules (short RLS transaction)
+  const userRules = await execDb((tx) =>
+    tx
+      .select()
+      .from(categorizationRules)
+      .where(
+        and(
+          eq(categorizationRules.userId, input.userId),
+          eq(categorizationRules.isActive, true),
+          isNull(categorizationRules.deletedAt),
+        ),
+      )
+      .orderBy(asc(categorizationRules.priority)),
+  );
 
   const matchedRule = matchDeterministicRule(userRules, {
     description: input.description,
@@ -117,13 +122,15 @@ export async function categorizeTransaction(
   if (matchedRule) {
     // Best-effort rule hit counter update (never blocks categorization)
     try {
-      await db
-        .update(categorizationRules)
-        .set({
-          hitCount: sql`${categorizationRules.hitCount} + 1`,
-          lastMatchedAt: new Date(),
-        })
-        .where(eq(categorizationRules.id, matchedRule.id));
+      await execDb((tx) =>
+        tx
+          .update(categorizationRules)
+          .set({
+            hitCount: sql`${categorizationRules.hitCount} + 1`,
+            lastMatchedAt: new Date(),
+          })
+          .where(eq(categorizationRules.id, matchedRule.id)),
+      );
     } catch {
       // Ignore counter update failure in read-only or mocked contexts
     }
@@ -138,13 +145,14 @@ export async function categorizeTransaction(
     };
   }
 
-  // Layer 2: Semantic memory (pgvector scoped to user_id)
+  // Layer 2: Semantic memory (embedding outside tx, pgvector lookup inside short RLS tx)
   const semantic = await searchSemanticMemory(db, {
     userId: input.userId,
     description: input.description,
     merchantName: input.merchantName,
     amountCents: input.amountCents,
     type: kind,
+    runDb: input.runDb,
   });
 
   if (semantic.hit) {
@@ -158,26 +166,28 @@ export async function categorizeTransaction(
     };
   }
 
-  // Layer 3: LLM with Structured Outputs restricted to active user categories
-  const userCategories: UserCategoryOption[] = await db
-    .select({
-      id: categories.id,
-      name: categories.name,
-      slug: categories.slug,
-      systemKey: categories.systemKey,
-      parentId: categories.parentId,
-      level: categories.level,
-      kind: categories.kind,
-    })
-    .from(categories)
-    .where(
-      and(
-        eq(categories.userId, input.userId),
-        eq(categories.kind, kind),
-        eq(categories.isArchived, false),
-        isNull(categories.deletedAt),
+  // Layer 3: Read active user categories in short RLS tx, then call LLM outside tx
+  const userCategories: UserCategoryOption[] = await execDb((tx) =>
+    tx
+      .select({
+        id: categories.id,
+        name: categories.name,
+        slug: categories.slug,
+        systemKey: categories.systemKey,
+        parentId: categories.parentId,
+        level: categories.level,
+        kind: categories.kind,
+      })
+      .from(categories)
+      .where(
+        and(
+          eq(categories.userId, input.userId),
+          eq(categories.kind, kind),
+          eq(categories.isArchived, false),
+          isNull(categories.deletedAt),
+        ),
       ),
-    );
+  );
 
   const llmResult = await categorizeWithLlm({
     description: input.description,

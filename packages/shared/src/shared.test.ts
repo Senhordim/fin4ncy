@@ -58,22 +58,30 @@ describe('Monetary helpers', () => {
     expect(() => computeSignedAmountCents(5000, 'transfer')).toThrow(RangeError);
   });
 
-  it('parses decimal currency strings consistently with half-up rounding and rejects invalid inputs', () => {
-    expect(parseDecimalToCents('89,90')).toBe(8990);
-    expect(parseDecimalToCents('R$ 1.234,56')).toBe(123456);
-    expect(parseDecimalToCents('$1,234.56')).toBe(123456);
-    expect(parseDecimalToCents('19.99')).toBe(1999);
-    expect(parseDecimalToCents('100')).toBe(10000);
+  it('parses decimal currency strings in pt-BR/US formats with half-up rounding and rejects invalid inputs', () => {
+    // pt-BR thousands separator: dot followed by 3 digits (no comma)
+    expect(parseDecimalToCents('1.234')).toBe(123400);
+    expect(parseDecimalToCents('R$ 1.234')).toBe(123400);
+    expect(parseDecimalToCents('12.345')).toBe(1234500);
     expect(parseDecimalToCents('1.234.567')).toBe(123456700);
     expect(parseDecimalToCents('1,234,567')).toBe(123456700);
-    // Consistent handling of single comma vs single dot with 3 decimal digits
-    expect(parseDecimalToCents('1,234')).toBe(123);
-    expect(parseDecimalToCents('1.234')).toBe(123);
-    // Rounding (never truncation) on 3+ decimal places
+    // pt-BR & US mixed thousands + decimal
+    expect(parseDecimalToCents('1.234,56')).toBe(123456);
+    expect(parseDecimalToCents('R$ 1.234,56')).toBe(123456);
+    expect(parseDecimalToCents('$1,234.56')).toBe(123456);
+    // pt-BR & US decimals
+    expect(parseDecimalToCents('89,90')).toBe(8990);
+    expect(parseDecimalToCents('12,5')).toBe(1250);
+    expect(parseDecimalToCents('1,99')).toBe(199);
+    expect(parseDecimalToCents('10.50')).toBe(1050);
+    expect(parseDecimalToCents('19.99')).toBe(1999);
+    expect(parseDecimalToCents('100')).toBe(10000);
+    // Half-up rounding (never truncation) on 3+ decimal places
     expect(parseDecimalToCents('10,006')).toBe(1001);
-    expect(parseDecimalToCents('10.005')).toBe(1001);
+    expect(parseDecimalToCents('10,005')).toBe(1001);
     expect(parseDecimalToCents('10,995')).toBe(1100);
-    expect(parseDecimalToCents('-10.005')).toBe(-1001);
+    expect(parseDecimalToCents('-10,005')).toBe(-1001);
+    expect(parseDecimalToCents('0.005')).toBe(1);
     // Rejects invalid strings
     expect(() => parseDecimalToCents('')).toThrow(RangeError);
     expect(() => parseDecimalToCents('abc')).toThrow(RangeError);

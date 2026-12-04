@@ -234,10 +234,10 @@ class AppStore {
     if (this.isDemoMode) return;
     const hadSession = this.user !== null;
     setAccessToken(null);
+    // Preserva a fila offline em IndexedDB quando a sessão expira (pausa sem apagar);
+    // somente logout() explícito limpa o outbox.
     outbox.setActiveUserId(null);
-    if (hadSession) {
-      await outbox.clear();
-    }
+    outbox.setPaused(true);
     this.clearDomainState();
     if (browser && hadSession) {
       toast.error('Sessão expirada', 'Faça login novamente para continuar.');

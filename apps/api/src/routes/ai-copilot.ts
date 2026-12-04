@@ -332,26 +332,28 @@ aiCopilotRoutes.openapi(sendMessageRoute, async (c) => {
         emit,
       );
 
-      // Item 25: Do NOT persist rate-limited/provider-error responses as assistant history
-      if (!reply.rateLimited) {
-        await withUserContext(db, userId, async (tx) => {
-          await tx.insert(aiMessages).values({
-            id: assistantMessageId,
-            conversationId,
-            userId,
-            role: 'assistant',
-            content: reply.content,
-            citations: reply.citations,
-            toolCalls: (reply.toolCalls as Record<string, unknown>[]) ?? null,
-            model: reply.model,
-          });
-
-          await tx
-            .update(aiConversations)
-            .set({ updatedAt: new Date() })
-            .where(eq(aiConversations.id, conversationId));
-        });
+      // Item 25 + A.4: Do NOT persist or emit `done` on rate-limit, client abort, or empty content
+      if (reply.rateLimited || reply.aborted || !reply.content.trim()) {
+        return;
       }
+
+      await withUserContext(db, userId, async (tx) => {
+        await tx.insert(aiMessages).values({
+          id: assistantMessageId,
+          conversationId,
+          userId,
+          role: 'assistant',
+          content: reply.content,
+          citations: reply.citations,
+          toolCalls: (reply.toolCalls as Record<string, unknown>[]) ?? null,
+          model: reply.model,
+        });
+
+        await tx
+          .update(aiConversations)
+          .set({ updatedAt: new Date() })
+          .where(eq(aiConversations.id, conversationId));
+      });
 
       if (!closed) {
         await stream.writeSSE({

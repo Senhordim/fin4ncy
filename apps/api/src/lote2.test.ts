@@ -173,6 +173,13 @@ describe('Lote 2 — Isolamento entre usuários & Segurança (apps/api)', () => 
           onConflictDoNothing: vi.fn().mockReturnThis(),
           returning: vi.fn().mockResolvedValue([]),
         }),
+        // Reclaim UPDATE returns [] because reservation is still fresh (<60s)
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockReturnThis(),
+          where: vi.fn().mockReturnValue({
+            returning: vi.fn().mockResolvedValue([]),
+          }),
+        }),
         select: vi.fn().mockReturnValue({
           from: vi.fn().mockReturnThis(),
           where: vi.fn().mockReturnThis(),
